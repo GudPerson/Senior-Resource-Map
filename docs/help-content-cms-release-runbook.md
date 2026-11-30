@@ -60,6 +60,7 @@ Install [the reviewed workflow template](templates/help-content-release.yml) as 
 | --- | --- |
 | Repository variable `HELP_CMS_API_ORIGIN` | `https://api.carearound.sg`. |
 | Repository variable `HELP_CMS_PUBLIC_APP_ORIGIN` | `https://app.carearound.sg`. |
+| Environment variable `HELP_CMS_PAGES_PROJECT` | Set to `carearound-app-sg` in `help-content-production`. Production execution requires this explicit target. The publisher checks the project's hostname, main branch, and recovery deployment before uploading. |
 | Environment/repository secret `HELP_CMS_RELEASE_TOKEN` | Same dedicated runner secret configured on the Worker. |
 | Environment/repository secret `CLOUDFLARE_ACCOUNT_ID` | Existing CareAround account identifier. |
 | Environment/repository secret `CLOUDFLARE_API_TOKEN` | Existing authorised release token with the Worker/Pages deployment and deployment-metadata access the adapter uses. Keep it scoped to the existing account/resources; do not substitute an account-wide administrative key. |
@@ -68,6 +69,8 @@ Install [the reviewed workflow template](templates/help-content-release.yml) as 
 | Fixed `HELP_CMS_WRANGLER_VERSION` | `4.145.0`, already pinned in the template; the adapter rejects another version. |
 
 The Worker dispatch token and the workflow's automatic `GITHUB_TOKEN` are distinct. The Worker token needs private Actions dispatch and run-read access plus repository metadata; the workflow token does not need to push either repository. R2 provisioning and credential setup are operator actions, not workflow capabilities.
+
+For Joshua's account, provide a dedicated Cloudflare token with Workers Scripts Edit and Cloudflare Pages Edit. The publisher verifies that the account owns the live API Worker version and the public app project. It generates its private Worker configuration using the verified destination bindings. The same configuration is used for the Wrangler dry run and release. The Worker upload leaves the existing route and one-minute cron under Cloudflare's current configuration. Keep the old account out of the workflow credentials.
 
 Preserve the exact workflow `run-name`, `Help publication` followed by its `inputs.job_id`. The owner’s Check release job action matches this display title, `workflow_dispatch`, and branch `main`; a renamed title prevents reconciliation. The template uses Node `22.14.0`, Ubuntu, a 45-minute timeout and concurrency group `carearound-help-content-production` with cancellation disabled.
 
