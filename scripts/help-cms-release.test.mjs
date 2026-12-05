@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +9,8 @@ import {
     digestValue, sha256Bytes, httpsOrigin, readReleaseConfiguration, assertPrivateAutomation,
     validateSnapshot, validateOwnerReview, assertContentOnlyPaths, validateBaseSource, validateSourceIdentities,
     deriveEditorialCorrections, collectApprovedMedia, readBoundedBytes, verifyPublicArtifacts, verifyOrdinaryHtmlDelivery,
-    pairedRelease, observeVerifiedPublicRelease, deploymentArguments, pagesDeployment, runnerReceipt, assertLatestHelpContentForAppRelease, validatedWranglerPath, validateRecoverySurfaces, priorReleaseState, postReceipt, postCheckpoint, uncommittedContentPaths, assertPrivateSeedUntracked, verifiedPreviousContentDigest,
+    assertConfiguredWorker, prepareProductionWorkerConfig, runHelpContentRelease,
+    pairedRelease, observeVerifiedPublicRelease, deploymentArguments, assertConfiguredPagesProject, pagesDeployment, runnerReceipt, assertLatestHelpContentForAppRelease, validatedWranglerPath, validateRecoverySurfaces, priorReleaseState, postReceipt, postCheckpoint, uncommittedContentPaths, assertPrivateSeedUntracked, verifiedPreviousContentDigest,
 } from './help-cms-release.mjs';
 
 const revision = 'a'.repeat(40), buildRevision = 'b'.repeat(40);
@@ -42,8 +43,14 @@ const baseline = { facts: [{ id: fact.id, digest: digestValue(fact) }], topics: 
 const compiled = (f = fact, top = topic) => ({ facts: f ? [{ ...f, articleId: 'HC-01', sectionId: 'overview', articleRoute: '/help-centre/overview#overview', visibility: 'public' }] : [], topics: top ? [top] : [] });
 
 const pagesConfiguration = { cloudflareAccountId: 'f'.repeat(32), cloudflareToken: 'fictional-cloudflare-token' };
+const releaseEnvironment = {
+    HELP_CMS_RELEASE_ID: releaseId, HELP_CMS_JOB_ID: jobId, HELP_CMS_CONTENT_DIGEST: 'c'.repeat(64),
+    HELP_CMS_BASE_SOURCE_REVISION: revision, HELP_CMS_RELEASE_TOKEN: 'private-placeholder-'.repeat(2),
+    HELP_CMS_API_ORIGIN: 'https://api.carearound.sg', GITHUB_ACTIONS: 'true',
+    GITHUB_REPOSITORY: 'Owner/private-releases', GITHUB_TOKEN: 'fixture-token', HELP_CMS_WRANGLER_VERSION: '4.145.0',
+};
 const deployment = (overrides = {}) => ({ id: pagesId, environment: 'production', created_on: '2026-10-05T12:00:00Z',
-    deployment_trigger: { metadata: { commit_hash: buildRevision } }, latest_stage: { status: 'success' }, ...overrides });
+    deployment_trigger: { metadata: { commit_hash: buildRevision, branch: 'main' } }, latest_stage: { status: 'success' }, ...overrides });
 const unrelatedDeployments = () => Array.from({ length: 25 }, () => deployment({
     deployment_trigger: { metadata: { commit_hash: revision } },
 }));
@@ -64,8 +71,151 @@ test('Pages lookup uses the accepted page size and requires the exact successful
     });
     assert.equal(result, pagesId);
     assert.equal(requested.length, 1);
+    assert.equal(requested[0].pathname, '/client/v4/accounts/' + pagesConfiguration.cloudflareAccountId + '/pages/projects/senior-resource-map/deployments');
     assert.equal(requested[0].searchParams.get('per_page'), '25');
     assert.equal(requested[0].searchParams.get('page'), '1');
+});
+
+test('a configured Pages project is used for the upload and both release and recovery lookups', async () => {
+    const config = readReleaseConfiguration({ ...releaseEnvironment, HELP_CMS_PAGES_PROJECT: 'carearound-app-sg',
+        CLOUDFLARE_ACCOUNT_ID: pagesConfiguration.cloudflareAccountId, CLOUDFLARE_API_TOKEN: pagesConfiguration.cloudflareToken });
+    const args = deploymentArguments('pages', buildRevision, config.pagesProject);
+    assert.equal(args[args.indexOf('--project-name') + 1], 'carearound-app-sg');
+    const readDeployments = async url => {
+        assert.equal(new URL(url).pathname, '/client/v4/accounts/' + config.cloudflareAccountId + '/pages/projects/carearound-app-sg/deployments');
+        return responseJson({ success: true, result: [deployment()] });
+    };
+    assert.equal(await pagesDeployment(config, buildRevision, readDeployments), pagesId);
+    assert.equal(await pagesDeployment(config, buildRevision, readDeployments, pagesId), pagesId);
+    await assert.rejects(pagesDeployment(config, buildRevision, readDeployments, oldWorkerId), /no successful deployment/);
+    const wrongBranch = async () => responseJson({ success: true, result: [
+        deployment({ deployment_trigger: { metadata: { commit_hash: buildRevision, branch: 'preview' } } }),
+    ] });
+    await assert.rejects(pagesDeployment(config, buildRevision, wrongBranch, pagesId), /no successful deployment/);
+});
+
+test('the release rejects invalid Pages project names and treats a blank workflow setting as the default', () => {
+    assert.equal(readReleaseConfiguration(releaseEnvironment).pagesProject, 'senior-resource-map');
+    assert.equal(readReleaseConfiguration({ ...releaseEnvironment, HELP_CMS_PAGES_PROJECT: '' }).pagesProject, 'senior-resource-map');
+    for (const invalid of ['../pages', 'carearound-app-sg?branch=test', ' https://example.test/ ', '--project-name=wrong']) {
+        assert.throws(() => readReleaseConfiguration({ ...releaseEnvironment, HELP_CMS_PAGES_PROJECT: invalid }), /Pages project name/);
+        assert.throws(() => deploymentArguments('pages', buildRevision, invalid), /Pages project name/);
+    }
+});
+
+test('the new Pages project must serve the app hostname from its main production branch', async () => {
+    const config = { ...pagesConfiguration, pagesProject: 'carearound-app-sg', appOrigin: 'https://app.carearound.sg' };
+    const project = { name: config.pagesProject, production_branch: 'main', domains: ['carearound-app-sg.pages.dev', 'app.carearound.sg'] };
+    const projectUrl = 'https://api.cloudflare.com/client/v4/accounts/' + config.cloudflareAccountId + '/pages/projects/carearound-app-sg';
+    const domainUrl = projectUrl + '/domains/app.carearound.sg';
+    const urls = [];
+    await assertConfiguredPagesProject(config, async (url, options) => {
+        urls.push(url);
+        assert.equal(options.headers.Authorization, 'Bearer fictional-cloudflare-token');
+        assert.equal(options.redirect, 'error');
+        return responseJson({ success: true, result: url === projectUrl ? project : { name: 'app.carearound.sg', status: 'active' } });
+    });
+    assert.deepEqual(urls, [projectUrl, domainUrl]);
+    for (const result of [null, { ...project, name: 'senior-resource-map' }, { ...project, production_branch: 'preview' },
+        { ...project, domains: ['carearound-app-sg.pages.dev'] }]) {
+        await assert.rejects(assertConfiguredPagesProject(config, async () => responseJson({ success: true, result })),
+            /public app hostname and main production branch/);
+    }
+    await assert.rejects(assertConfiguredPagesProject(config, async url => responseJson({ success: true,
+        result: url === projectUrl ? project : { name: 'app.carearound.sg', status: 'pending' },
+    })), /Pages custom hostname must be active/);
+});
+
+const productionTarget = { ...pagesConfiguration, pagesProject: 'carearound-app-sg',
+    appOrigin: 'https://app.carearound.sg', apiOrigin: 'https://api.carearound.sg' };
+const liveWorker = { workerVersionId: workerId, workerSourceRevision: buildRevision };
+const workerApiPath = '/workers/scripts/senior-resource-map-api';
+const configuredNamespace = '1'.repeat(32);
+function workerPreflightResponses() {
+    return {
+        '/workers/domains': [{ hostname: 'api.carearound.sg', service: 'senior-resource-map-api', environment: 'production' }],
+        [workerApiPath + '/deployments']: { deployments: [{ versions: [{ version_id: workerId, percentage: 100 }] }] },
+        [workerApiPath + '/schedules']: { schedules: [{ cron: '* * * * *' }] },
+        [workerApiPath + '/subdomain']: { enabled: false, previews_enabled: false },
+        [workerApiPath + '/versions/' + workerId]: {
+            id: workerId, annotations: { 'workers/tag': 'git-' + buildRevision },
+            resources: {
+                script: { handlers: ['fetch', 'scheduled'] },
+                script_runtime: { compatibility_date: '2026-03-12', compatibility_flags: ['nodejs_compat'] },
+                bindings: [
+                    { type: 'version_metadata', name: 'CF_VERSION_METADATA' },
+                    { type: 'kv_namespace', name: 'MAP_CACHE', namespace_id: configuredNamespace },
+                    { type: 'r2_bucket', name: 'HELP_CMS_BUCKET', bucket_name: 'carearound-help-content-private' },
+                    ...['DATABASE_URL', 'JWT_SECRET', 'GOOGLE_MAPS_API_KEY', 'CLOUDINARY_URL'].map(name => ({ type: 'secret_text', name })),
+                    { type: 'plain_text', name: 'NODE_ENV', text: 'fictional-value-not-for-source' },
+                ],
+            },
+        },
+    };
+}
+function workerPreflightFetch(responses) {
+    return async (url, options) => {
+        const prefix = 'https://api.cloudflare.com/client/v4/accounts/' + productionTarget.cloudflareAccountId;
+        assert.ok(url.startsWith(prefix), 'the read must stay inside the configured Cloudflare account');
+        assert.equal(options.headers.Authorization, 'Bearer ' + productionTarget.cloudflareToken);
+        assert.equal(options.redirect, 'error');
+        const path = url.slice(prefix.length);
+        assert.ok(Object.hasOwn(responses, path), path);
+        return responseJson({ success: true, result: responses[path] });
+    };
+}
+
+test('production execution refuses the old Pages target and unrelated public origins before network access', async () => {
+    for (const overrides of [{}, { HELP_CMS_PAGES_PROJECT: 'senior-resource-map' },
+        { HELP_CMS_PAGES_PROJECT: 'carearound-app-rehearsal' },
+        { HELP_CMS_PAGES_PROJECT: 'carearound-app-sg', HELP_CMS_PUBLIC_APP_ORIGIN: 'https://preview.example.test' },
+        { HELP_CMS_PAGES_PROJECT: 'carearound-app-sg', HELP_CMS_API_ORIGIN: 'https://preview.example.test' }]) {
+        await assert.rejects(runHelpContentRelease({ execute: true,
+            env: { ...releaseEnvironment, ...overrides }, fetchImpl: () => assert.fail('unexpected network access') }),
+        /production CareAround release target/);
+    }
+});
+
+test('a serving Worker supplies only the verified deployment bindings and runtime options to the temp config', async t => {
+    const root = temp(t), privateDirectory = temp(t);
+    const configPath = await prepareProductionWorkerConfig({
+        root, privateDirectory, config: productionTarget, live: liveWorker,
+        fetchImpl: workerPreflightFetch(workerPreflightResponses()),
+    });
+    assert.equal(configPath, join(privateDirectory, 'worker-deploy.json'));
+    assert.equal(statSync(configPath).mode & 0o777, 0o600);
+    assert.deepEqual(JSON.parse(readFileSync(configPath, 'utf8')), {
+        account_id: productionTarget.cloudflareAccountId,
+        name: 'senior-resource-map-api', main: join(root, 'server/src/worker.js'),
+        compatibility_date: '2026-03-12', compatibility_flags: ['nodejs_compat'],
+        workers_dev: false, preview_urls: false,
+        version_metadata: { binding: 'CF_VERSION_METADATA' },
+        kv_namespaces: [{ binding: 'MAP_CACHE', id: configuredNamespace }],
+        r2_buckets: [{ binding: 'HELP_CMS_BUCKET', bucket_name: 'carearound-help-content-private' }],
+    });
+    const args = deploymentArguments('worker', buildRevision, configPath);
+    assert.equal(args[args.indexOf('--config') + 1], configPath);
+    assert.ok(args.includes('--keep-vars'));
+});
+
+test('the destination Worker guard rejects drift in hosting, schedule, provenance and binding identity', async () => {
+    const version = workerApiPath + '/versions/' + workerId;
+    const rejected = [
+        [r => r['/workers/domains'][0].service = 'wrong-worker', /custom hostname/],
+        [r => r[workerApiPath + '/deployments'].deployments[0].versions[0].percentage = 50, /100%/],
+        [r => r[workerApiPath + '/schedules'].schedules = [], /one-minute schedule/],
+        [r => r[workerApiPath + '/subdomain'].previews_enabled = true, /preview URLs/],
+        [r => r[version].annotations['workers/tag'] = 'git-' + revision, /tagged Worker version/],
+        [r => r[version].resources.script.handlers = ['fetch'], /fetch and scheduled/],
+        [r => r[version].resources.bindings.find(b => b.name === 'MAP_CACHE').namespace_id = '', /binding configuration/],
+        [r => r[version].resources.bindings.find(b => b.name === 'HELP_CMS_BUCKET').bucket_name = 'wrong-bucket', /binding configuration/],
+        [r => r[version].resources.bindings.push({ type: 'ai', name: 'AI' }), /binding configuration/],
+    ];
+    for (const [update, message] of rejected) {
+        const responses = workerPreflightResponses();
+        update(responses);
+        await assert.rejects(assertConfiguredWorker(productionTarget, liveWorker, workerPreflightFetch(responses)), message);
+    }
 });
 
 test('Pages recovery finds an older exact build on the second page', async () => {
@@ -161,8 +311,7 @@ test('configured origin cannot smuggle a token through credentials, a path, quer
     }
 });
 test('public or unverified runner configuration is rejected before retrieving private content', async () => {
-    const env = { HELP_CMS_RELEASE_ID: releaseId, HELP_CMS_JOB_ID: jobId, HELP_CMS_CONTENT_DIGEST: 'c'.repeat(64), HELP_CMS_BASE_SOURCE_REVISION: revision,
-        HELP_CMS_RELEASE_TOKEN: 'private-placeholder-'.repeat(2), HELP_CMS_API_ORIGIN: 'https://api.carearound.sg', GITHUB_ACTIONS: 'true', GITHUB_REPOSITORY: 'Owner/private-releases', GITHUB_TOKEN: 'fixture-token', HELP_CMS_WRANGLER_VERSION: '4.145.0' };
+    const env = releaseEnvironment;
     const config = readReleaseConfiguration(env);
     await assertPrivateAutomation(config, async () => responseJson({ private: true, full_name: 'Owner/private-releases' }));
     assert.throws(() => readReleaseConfiguration({ ...env, GITHUB_REPOSITORY: 'GudPerson/Senior-Resource-Map' }), /private automation/);

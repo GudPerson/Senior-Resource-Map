@@ -11,6 +11,10 @@ const RELEASE = /^\d{13}-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const ARTICLE = /^HC-\d{2,3}$/;
+const DEFAULT_PAGES_PROJECT = 'senior-resource-map';
+const PRODUCTION_PAGES_PROJECT = 'carearound-app-sg';
+const PRODUCTION_WORKER = 'senior-resource-map-api';
+const WORKER_API_PATH = '/workers/scripts/' + PRODUCTION_WORKER;
 export const PUBLIC_SOURCE_REPOSITORY = 'GudPerson/Senior-Resource-Map';
 export const REVIEWED_WRANGLER_VERSION = '4.145.0';
 export const GENERATED_CONTENT_PATHS = Object.freeze([
@@ -60,6 +64,10 @@ export function httpsOrigin(value) {
         && url.pathname === '/' && !url.search && !url.hash, 'a configured HTTPS origin is required.');
     return url.origin;
 }
+function validatedPagesProject(project = DEFAULT_PAGES_PROJECT) {
+    check(typeof project === 'string' && /^[a-z0-9][a-z0-9-]*$/.test(project), 'invalid Pages project name.');
+    return project;
+}
 export function readReleaseConfiguration(env = process.env) {
     check(RELEASE.test(env.HELP_CMS_RELEASE_ID || '') && UUID.test(env.HELP_CMS_JOB_ID || ''), 'invalid release or job identity.');
     check(DIGEST.test(env.HELP_CMS_CONTENT_DIGEST || '') && SHA.test(env.HELP_CMS_BASE_SOURCE_REVISION || ''), 'invalid dispatched digest or source revision.');
@@ -72,6 +80,7 @@ export function readReleaseConfiguration(env = process.env) {
         releaseId: env.HELP_CMS_RELEASE_ID, jobId: env.HELP_CMS_JOB_ID,
         snapshotDigest: env.HELP_CMS_CONTENT_DIGEST, baseSourceRevision: env.HELP_CMS_BASE_SOURCE_REVISION,
         apiOrigin: httpsOrigin(env.HELP_CMS_API_ORIGIN), appOrigin: httpsOrigin(env.HELP_CMS_PUBLIC_APP_ORIGIN || 'https://app.carearound.sg'),
+        pagesProject: validatedPagesProject(env.HELP_CMS_PAGES_PROJECT === '' ? undefined : env.HELP_CMS_PAGES_PROJECT),
         releaseToken: env.HELP_CMS_RELEASE_TOKEN, githubToken: env.GITHUB_TOKEN, automationRepository: env.GITHUB_REPOSITORY,
         cloudflareAccountId: env.CLOUDFLARE_ACCOUNT_ID, cloudflareToken: env.CLOUDFLARE_API_TOKEN,
         wranglerVersion: REVIEWED_WRANGLER_VERSION,
@@ -354,15 +363,15 @@ export function validatedWranglerPath(root, expectedVersion) {
         'the installed Wrangler package does not match the reviewed exact version.');
     return file;
 }
-export function deploymentArguments(target, revision) {
+export function deploymentArguments(target, revision, configuredTarget) {
     check(SHA.test(revision), 'a clean private build commit is required.');
-    if (target === 'worker') return ['deploy', '--keep-vars', '--config', 'wrangler.toml', '--tag', 'git-' + revision,
+    if (target === 'worker') return ['deploy', '--keep-vars', '--config', configuredTarget || 'wrangler.toml', '--tag', 'git-' + revision,
         '--define', '__CAREAROUND_SOURCE_REVISION__:' + JSON.stringify(revision)];
     check(target === 'pages', 'unknown deployment target.');
-    return ['pages', 'deploy', 'dist', '--project-name', 'senior-resource-map', '--branch', 'main',
+    return ['pages', 'deploy', 'dist', '--project-name', validatedPagesProject(configuredTarget), '--branch', 'main',
         '--commit-hash', revision, '--commit-dirty=false', '--skip-caching'];
 }
-export async function runQualityGates(root, config, compiled, privateDirectory, records = []) {
+export async function runQualityGates(root, config, compiled, privateDirectory, records = [], workerArgs = deploymentArguments('worker', compiled.buildSourceRevision)) {
     const gate = (name, action) => {
         try { action(); records.push({ gate: name, passed: true }); }
         catch (error) { records.push({ gate: name, passed: false }); error.releaseStage = name; throw error; }
@@ -370,7 +379,6 @@ export async function runQualityGates(root, config, compiled, privateDirectory, 
     const env = { ...childEnvironment(), CF_PAGES: '1', CF_PAGES_COMMIT_SHA: compiled.buildSourceRevision };
     gate('release-adapter-tests', () => command(process.execPath, ['--test', 'scripts/help-cms-release.test.mjs'], { cwd: root, env }));
     for (const args of [['run', 'verify:quality'], ['run', 'test:map-lockdown']]) gate(args[1], () => command('npm', args, { cwd: root, env }));
-    const workerArgs = deploymentArguments('worker', compiled.buildSourceRevision);
     gate('worker-dry-run', () => command(process.execPath, [validatedWranglerPath(join(privateDirectory, 'tools'), config.wranglerVersion), ...workerArgs, '--dry-run', '--outdir', join(privateDirectory, 'worker-dry-run')],
         { cwd: join(root, 'server'), env: childEnvironment() }));
     check(existsSync(join(root, 'client/functions')), 'the Pages Functions source is missing.');
@@ -576,19 +584,113 @@ export async function observeVerifiedPublicRelease(config, compiled, { fetchImpl
         }
     }
 }
-export async function pagesDeployment(config, revision, fetchImpl = fetch) {
+function cloudflareAccountUrl(config) {
     check(/^[a-f0-9]{32}$/.test(config.cloudflareAccountId || '') && isText(config.cloudflareToken), 'Cloudflare release verification is not configured.');
+    return 'https://api.cloudflare.com/client/v4/accounts/' + config.cloudflareAccountId;
+}
+function cloudflarePagesProjectUrl(config) {
+    return cloudflareAccountUrl(config) + '/pages/projects/' + validatedPagesProject(config.pagesProject);
+}
+function assertProductionTarget(config) {
+    check(config.pagesProject === PRODUCTION_PAGES_PROJECT && config.appOrigin === 'https://app.carearound.sg'
+        && config.apiOrigin === 'https://api.carearound.sg', 'the production CareAround release target must be configured explicitly.');
+}
+async function cloudflareResult(config, path, fetchImpl) {
+    const response = await fetchJson(cloudflareAccountUrl(config) + path, {
+        fetchImpl, maximumBytes: 1024 * 1024, headers: { Authorization: 'Bearer ' + config.cloudflareToken },
+    });
+    check(response.success === true && response.result != null, 'Cloudflare did not confirm the deployment metadata.');
+    return response.result;
+}
+async function taggedWorkerVersion(config, versionId, revision, fetchImpl) {
+    check(UUID.test(versionId || '') && SHA.test(revision || ''), 'the tagged Worker version identity is unavailable.');
+    const version = await cloudflareResult(config, WORKER_API_PATH + '/versions/' + versionId, fetchImpl);
+    check(version.id === versionId && version.annotations?.['workers/tag'] === 'git-' + revision,
+        'the serving account does not contain the exact tagged Worker version.');
+    return version.resources;
+}
+export async function assertConfiguredWorker(config, live, fetchImpl = fetch) {
+    assertProductionTarget(config);
+    const [domains, deployments, schedules, subdomain, resources] = await Promise.all([
+        cloudflareResult(config, '/workers/domains', fetchImpl),
+        cloudflareResult(config, WORKER_API_PATH + '/deployments', fetchImpl),
+        cloudflareResult(config, WORKER_API_PATH + '/schedules', fetchImpl),
+        cloudflareResult(config, WORKER_API_PATH + '/subdomain', fetchImpl),
+        taggedWorkerVersion(config, live.workerVersionId, live.workerSourceRevision, fetchImpl),
+    ]);
+    const hostname = new URL(config.apiOrigin).hostname;
+    const matches = Array.isArray(domains) ? domains.filter(entry => entry.hostname === hostname) : [];
+    check(matches.length === 1 && matches[0].service === PRODUCTION_WORKER && matches[0].environment === 'production',
+        'the configured account does not serve the API custom hostname from its production Worker.');
+    const versions = deployments.deployments?.[0]?.versions;
+    check(Array.isArray(versions) && versions.length === 1 && versions[0].percentage === 100
+        && versions[0].version_id === live.workerVersionId, 'the published API Worker version must serve 100% of traffic.');
+    check(Array.isArray(schedules.schedules) && schedules.schedules.length === 1 && schedules.schedules[0].cron === '* * * * *',
+        'the Worker must have exactly one one-minute schedule.');
+    check(subdomain.enabled === false && subdomain.previews_enabled === false, 'the Worker must have workers.dev and preview URLs disabled.');
+    check(Array.isArray(resources?.script?.handlers) && ['fetch', 'scheduled'].every(handler => resources.script.handlers.includes(handler)),
+        'the Worker must provide fetch and scheduled handlers.');
+
+    const bindings = resources.bindings;
+    check(Array.isArray(bindings) && bindings.every(binding => typeof binding?.name === 'string')
+        && new Set(bindings.map(binding => binding.name)).size === bindings.length, 'the Worker binding configuration is invalid.');
+    const expectedTypes = new Map([['CF_VERSION_METADATA', 'version_metadata'], ['MAP_CACHE', 'kv_namespace'], ['HELP_CMS_BUCKET', 'r2_bucket']]);
+    const byName = new Map(bindings.map(binding => [binding.name, binding]));
+    check(bindings.every(binding => expectedTypes.has(binding.name) || ['secret_text', 'plain_text'].includes(binding.type))
+        && [...expectedTypes].every(([name, type]) => byName.get(name)?.type === type)
+        && ['DATABASE_URL', 'JWT_SECRET', 'GOOGLE_MAPS_API_KEY', 'CLOUDINARY_URL'].every(name => byName.get(name)?.type === 'secret_text')
+        && /^[a-f0-9]{32}$/.test(byName.get('MAP_CACHE')?.namespace_id || '')
+        && byName.get('HELP_CMS_BUCKET')?.bucket_name === 'carearound-help-content-private',
+    'the Worker binding configuration cannot be preserved by this release.');
+
+    const runtime = resources.script_runtime;
+    check(/^\d{4}-\d{2}-\d{2}$/.test(runtime?.compatibility_date || '') && Array.isArray(runtime.compatibility_flags)
+        && runtime.compatibility_flags.every(flag => typeof flag === 'string' && /^[a-z0-9_]{1,80}$/.test(flag)),
+    'the Worker runtime configuration is invalid.');
+    return {
+        compatibility_date: runtime.compatibility_date, compatibility_flags: runtime.compatibility_flags,
+        version_metadata: { binding: 'CF_VERSION_METADATA' },
+        kv_namespaces: [{ binding: 'MAP_CACHE', id: byName.get('MAP_CACHE').namespace_id }],
+        r2_buckets: [{ binding: 'HELP_CMS_BUCKET', bucket_name: 'carearound-help-content-private' }],
+    };
+}
+export async function prepareProductionWorkerConfig({ root, privateDirectory, config, live, fetchImpl = fetch }) {
+    const settings = await assertConfiguredWorker(config, live, fetchImpl);
+    const path = join(privateDirectory, 'worker-deploy.json');
+    // Only these bindings are specified. Wrangler keeps the dashboard variables and
+    // secrets, and an omitted triggers/routes configuration leaves them in place.
+    writeFileSync(path, JSON.stringify({
+        account_id: config.cloudflareAccountId, name: PRODUCTION_WORKER, main: resolve(root, 'server/src/worker.js'),
+        workers_dev: false, preview_urls: false, ...settings,
+    }), { flag: 'wx', mode: 0o600 });
+    return path;
+}
+export async function assertConfiguredPagesProject(config, fetchImpl = fetch) {
+    const hostname = new URL(config.appOrigin).hostname;
+    const response = await fetchJson(cloudflarePagesProjectUrl(config), {
+        fetchImpl, headers: { Authorization: 'Bearer ' + config.cloudflareToken },
+    });
+    const project = response.result;
+    check(response.success === true && project?.name === config.pagesProject && project.production_branch === 'main'
+        && Array.isArray(project.domains) && project.domains.includes(hostname),
+    'the configured Pages project must use the public app hostname and main production branch.');
+    const domain = await cloudflareResult(config, '/pages/projects/' + validatedPagesProject(config.pagesProject) + '/domains/' + hostname, fetchImpl);
+    check(domain.name === hostname && domain.status === 'active', 'the Pages custom hostname must be active.');
+}
+export async function pagesDeployment(config, revision, fetchImpl = fetch, deploymentId) {
+    const url = cloudflarePagesProjectUrl(config);
     const pageSize = 25, maximumPages = 4, matches = [];
     // The Pages API accepts at most 25 records per page. Keep the original
     // bounded 100-deployment window, including older recovery builds.
     for (let page = 1; page <= maximumPages; page++) {
-        const response = await fetchJson('https://api.cloudflare.com/client/v4/accounts/' + config.cloudflareAccountId
-            + '/pages/projects/senior-resource-map/deployments?per_page=' + pageSize + '&page=' + page, {
+        const response = await fetchJson(url + '/deployments?per_page=' + pageSize + '&page=' + page, {
             fetchImpl, maximumBytes: 2 * 1024 * 1024, headers: { Authorization: 'Bearer ' + config.cloudflareToken },
         });
         check(response.success === true && Array.isArray(response.result) && response.result.length <= pageSize,
             'Pages deployment metadata is unavailable.');
         matches.push(...response.result.filter(entry => entry.environment === 'production'
+            && (deploymentId === undefined || entry.id === deploymentId)
+            && (config.pagesProject !== PRODUCTION_PAGES_PROJECT || entry.deployment_trigger?.metadata?.branch === 'main')
             && entry.deployment_trigger?.metadata?.commit_hash === revision && entry.latest_stage?.status === 'success' && UUID.test(entry.id || '')));
         if (response.result.length < pageSize) break;
     }
@@ -684,6 +786,7 @@ export async function postReceipt(config, receipt, fetchImpl) {
 }
 export async function runHelpContentRelease({ root = process.cwd(), env = process.env, fetchImpl = fetch, execute = false } = {}) {
     const config = readReleaseConfiguration(env);
+    if (execute) assertProductionTarget(config);
     await assertPrivateAutomation(config, fetchImpl);
     const envelope = await releaseSnapshot(config, config.releaseId, fetchImpl);
     const publication = validateSnapshot(envelope, config);
@@ -713,6 +816,14 @@ export async function runHelpContentRelease({ root = process.cwd(), env = proces
             contentDigest: before.find(item => item.version === publication.baseContentVersion)?.contentDigest || null,
             ...(result.productionAttempted ? { workerVersionId: null, workerSourceRevision: null } : {}) };
         result.recovery = recovery;
+        let workerConfigPath;
+        if (execute) {
+            await assertConfiguredPagesProject(config, fetchImpl);
+            recovery.pagesDeploymentId = await pagesDeployment(config, recovery.pagesSourceRevision, fetchImpl, recovery.pagesDeploymentId || undefined);
+            if (recovery.workerVersionId !== liveBefore.workerVersionId || recovery.workerSourceRevision !== liveBefore.workerSourceRevision)
+                await taggedWorkerVersion(config, recovery.workerVersionId, recovery.workerSourceRevision, fetchImpl);
+            workerConfigPath = await prepareProductionWorkerConfig({ root, privateDirectory, config, live: liveBefore, fetchImpl });
+        }
         // Only the configured HTTPS origin receives the private token. Media
         // metadata is retained for verification; private image bytes are discarded.
         const shared = await import(pathToFileURL(join(root, 'shared/helpContentCms.js')).href);
@@ -728,14 +839,16 @@ export async function runHelpContentRelease({ root = process.cwd(), env = proces
         if (firstReadiness.hasTarget) result.productionAttempted = true;
         if (DIGEST.test(prior.compiledContentDigest || '')) check(prior.compiledContentDigest === compiled.contentDigest,
             'the recovery compilation differs from the previously attempted immutable snapshot.');
-        await runQualityGates(root, config, compiled, privateDirectory, qualityGates);
+        const workerArgs = deploymentArguments('worker', compiled.buildSourceRevision, workerConfigPath);
+        await runQualityGates(root, config, compiled, privateDirectory, qualityGates, workerArgs);
         if (!execute) return { state: 'prepared', releaseId: config.releaseId, jobId: config.jobId,
             baseSourceRevision: config.baseSourceRevision, ...compiled, qualityGates, productionAttempted: false };
-        check(/^[a-f0-9]{32}$/.test(config.cloudflareAccountId || '') && isText(config.cloudflareToken), 'Cloudflare release execution is not configured.');
-        if (!recovery.pagesDeploymentId && recovery.pagesSourceRevision && before.find(item => item.target === 'client')?.version === publication.baseContentVersion)
-            recovery.pagesDeploymentId = await pagesDeployment(config, recovery.pagesSourceRevision, fetchImpl);
         const finalReadiness = validateRecoverySurfaces(await observeContentSurfaces(config, { fetchImpl }), allowedContent);
         if (finalReadiness.hasTarget) result.productionAttempted = true;
+        const settingsBeforeUpload = await assertConfiguredWorker(config, liveBefore, fetchImpl);
+        const { compatibility_date, compatibility_flags, version_metadata, kv_namespaces, r2_buckets } = jsonFile(workerConfigPath);
+        const reviewedSettings = { compatibility_date, compatibility_flags, version_metadata, kv_namespaces, r2_buckets };
+        check(digestValue(settingsBeforeUpload) === digestValue(reviewedSettings), 'the Worker deployment configuration changed during release preparation.');
         try { await postCheckpoint(config, compiled, recovery, { stage: 'prepared', attemptedTargets: [] }, fetchImpl); }
         catch (error) { error.releaseStage = 'prepared-checkpoint'; throw error; }
         const wrangler = validatedWranglerPath(join(privateDirectory, 'tools'), config.wranglerVersion);
@@ -744,11 +857,14 @@ export async function runHelpContentRelease({ root = process.cwd(), env = proces
             recovery, previous: result,
             beforeDeploy: targets => postCheckpoint(config, compiled, recovery, { stage: 'deploying', attemptedTargets: targets }, fetchImpl),
             assertSource: async () => assertPreparedSource(root, config, compiled.buildSourceRevision),
-            deployWorker: async () => command(process.execPath, [wrangler, ...deploymentArguments('worker', compiled.buildSourceRevision)], { cwd: join(root, 'server'), env: deployEnv }),
-            deployPages: async () => command(process.execPath, [wrangler, ...deploymentArguments('pages', compiled.buildSourceRevision)], { cwd: join(root, 'client'), env: deployEnv }),
+            deployWorker: async () => command(process.execPath, [wrangler, ...workerArgs], { cwd: join(root, 'server'), env: deployEnv }),
+            deployPages: async () => command(process.execPath, [wrangler, ...deploymentArguments('pages', compiled.buildSourceRevision, config.pagesProject)],
+                { cwd: join(root, 'client'), env: deployEnv }),
             observeWorker: async () => retryObservation(async () => {
                 const live = await observeReleases(config, fetchImpl);
                 check(live.workerSourceRevision === compiled.buildSourceRevision, 'Worker does not serve the private build commit.');
+                const servingSettings = await assertConfiguredWorker(config, live, fetchImpl);
+                check(digestValue(servingSettings) === digestValue(reviewedSettings), 'the Worker deployment configuration changed after upload.');
                 return live.workerVersionId;
             }),
             observePages: async () => retryObservation(() => pagesDeployment(config, compiled.buildSourceRevision, fetchImpl)),

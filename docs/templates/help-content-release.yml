@@ -4,6 +4,7 @@
 # Private repository variables:
 #   HELP_CMS_API_ORIGIN: https://api.carearound.sg
 #   HELP_CMS_PUBLIC_APP_ORIGIN: https://app.carearound.sg
+#   HELP_CMS_PAGES_PROJECT: carearound-app-sg in the production environment
 #
 # Private repository/environment secrets:
 #   HELP_CMS_RELEASE_TOKEN: the dedicated runner token configured on the API
@@ -76,6 +77,7 @@ jobs:
           HELP_CMS_BASE_SOURCE_REVISION: ${{ inputs.base_source_revision }}
           HELP_CMS_API_ORIGIN: ${{ vars.HELP_CMS_API_ORIGIN }}
           HELP_CMS_PUBLIC_APP_ORIGIN: ${{ vars.HELP_CMS_PUBLIC_APP_ORIGIN }}
+          HELP_CMS_PAGES_PROJECT: ${{ vars.HELP_CMS_PAGES_PROJECT }}
           HELP_CMS_WRANGLER_VERSION: '4.145.0'
           HELP_CMS_RELEASE_TOKEN: ${{ secrets.HELP_CMS_RELEASE_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
