@@ -12,7 +12,7 @@ const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const ARTICLE = /^HC-\d{2,3}$/;
 const DEFAULT_PAGES_PROJECT = 'senior-resource-map';
-const PRODUCTION_PAGES_PROJECT = 'carearound-app-sg';
+export const PRODUCTION_PAGES_PROJECT = 'carearound-app-sg';
 const PRODUCTION_WORKER = 'senior-resource-map-api';
 const WORKER_API_PATH = '/workers/scripts/' + PRODUCTION_WORKER;
 export const PUBLIC_SOURCE_REPOSITORY = 'GudPerson/Senior-Resource-Map';
@@ -595,6 +595,23 @@ function assertProductionTarget(config) {
     check(config.pagesProject === PRODUCTION_PAGES_PROJECT && config.appOrigin === 'https://app.carearound.sg'
         && config.apiOrigin === 'https://api.carearound.sg', 'the production CareAround release target must be configured explicitly.');
 }
+export function readAppProductionTarget(env = process.env) {
+    return {
+        pagesProject: PRODUCTION_PAGES_PROJECT,
+        appOrigin: 'https://app.carearound.sg',
+        apiOrigin: 'https://api.carearound.sg',
+        cloudflareAccountId: env.CLOUDFLARE_ACCOUNT_ID,
+        cloudflareToken: env.CLOUDFLARE_API_TOKEN,
+    };
+}
+
+export async function prepareAppProductionWorkerConfig({ root, privateDirectory, env = process.env, fetchImpl = fetch }) {
+    const config = readAppProductionTarget(env);
+    await assertConfiguredPagesProject(config, fetchImpl);
+    const live = await observeReleases(config, fetchImpl);
+    return prepareProductionWorkerConfig({ root, privateDirectory, config, live, fetchImpl });
+}
+
 async function cloudflareResult(config, path, fetchImpl) {
     const response = await fetchJson(cloudflareAccountUrl(config) + path, {
         fetchImpl, maximumBytes: 1024 * 1024, headers: { Authorization: 'Bearer ' + config.cloudflareToken },

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { getApiBaseCandidatesForEnvironment } from '../src/lib/apiBase.js';
 
 import {
     api,
@@ -39,6 +40,34 @@ test('GET requests retry another API base after a transient fetch failure', asyn
         'https://primary.example/api/health',
         'https://fallback.example/api/health',
     ]);
+});
+
+test('production GET and HEAD retry only the custom API during a network failure', async () => {
+    const baseCandidates = getApiBaseCandidatesForEnvironment({
+        hostname: 'app.carearound.sg',
+        envApiUrl: 'https://senior-resource-map-api.joshuachua79.workers.dev/api',
+    });
+
+    for (const method of ['GET', 'HEAD']) {
+        const calls = [];
+
+        await assert.rejects(
+            () => requestWithBaseCandidates(method, '/health', undefined, {
+                baseCandidates,
+                fetchImpl: async (url) => {
+                    calls.push(url);
+                    throw new TypeError('Failed to fetch');
+                },
+                retryDelayMs: 0,
+            }),
+            /Failed to fetch/,
+        );
+
+        assert.deepEqual(calls, [
+            'https://api.carearound.sg/api/health',
+            'https://api.carearound.sg/api/health',
+        ]);
+    }
 });
 
 test('keepalive request option is forwarded to fetch for unload-safe saves', async () => {
