@@ -1,4 +1,5 @@
 import { verifyCmsLiveContent } from './help-cms-live-content-guard.mjs';
+import { assertConfiguredPagesProject, PRODUCTION_PAGES_PROJECT, readAppProductionTarget } from './help-cms-release.mjs';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -12,7 +13,7 @@ export function clientReleaseArgs(source, extraArgs = []) {
     }
     return [
         'wrangler', 'pages', 'deploy', 'dist',
-        '--project-name', 'senior-resource-map',
+        '--project-name', PRODUCTION_PAGES_PROJECT,
         '--branch', 'main',
         '--commit-hash', source.sourceRevision,
         '--commit-dirty=false',
@@ -69,7 +70,9 @@ export function deployClientRelease({
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
     try {
-        await verifyCmsLiveContent(); deployClientRelease();
+        await verifyCmsLiveContent();
+        await assertConfiguredPagesProject(readAppProductionTarget());
+        deployClientRelease();
     } catch (error) {
         console.error(error.message);
         process.exitCode = 1;

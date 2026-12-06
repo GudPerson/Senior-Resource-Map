@@ -3,7 +3,6 @@ import { expect, test } from 'playwright/test';
 const DEFAULT_POSTAL_CODE = '680153';
 const DEFAULT_POSTAL_KEYWORD = 'active ageing';
 const CAREAROUND_API_BASE = 'https://api.carearound.sg/api';
-const CLOUDFLARE_FALLBACK_API_BASE = 'https://senior-resource-map-api.joshuachua79.workers.dev/api';
 const PARTNER_LOGIN_ATTEMPTS = 5;
 const PARTNER_LOGIN_RETRY_DELAY_MS = 1_500;
 const PARTNER_LOGIN_RESPONSE_TIMEOUT_MS = 20_000;
@@ -36,9 +35,6 @@ function resolveApiBase(baseURL) {
     const url = new URL(baseURL);
     if (url.hostname === 'app.carearound.sg') {
         return CAREAROUND_API_BASE;
-    }
-    if (url.hostname.endsWith('.pages.dev')) {
-        return CLOUDFLARE_FALLBACK_API_BASE;
     }
     return `${url.origin}/api`;
 }

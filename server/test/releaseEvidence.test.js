@@ -175,20 +175,22 @@ test('release route is non-caching, fails closed without compiled identity, and 
 test('guarded Worker command preserves release-line gates and rejects revision/config overrides', () => {
     const calls = [];
     const run = (...args) => { calls.push(args); return { status: 0 }; };
-    const args = { validate() { calls.push('validated'); }, readSource: () => clean, run, extraArgs: [] };
+    const workerConfig = '/tmp/verified-carearound-worker.json';
+    const args = { validate() { calls.push('validated'); }, readSource: () => clean, workerConfig, run, extraArgs: [] };
     deployWorkerRelease(args);
     assert.equal(calls[0], 'validated');
     assert.equal(calls[1][0], 'npx');
-    assert.deepEqual(calls[1][1], ['wrangler', 'deploy', '--keep-vars', '--config', 'wrangler.toml', '--tag', `git-${releaseRevision}`,
+    assert.deepEqual(calls[1][1], ['wrangler', 'deploy', '--keep-vars', '--config', workerConfig, '--tag', `git-${releaseRevision}`,
         '--define', `__CAREAROUND_SOURCE_REVISION__:"${releaseRevision}"`]);
     assert.equal(calls[1][2].shell, false);
     assert.ok(calls[1][2].cwd.endsWith('/server'));
     const noRun = () => assert.fail('deployment must not be attempted');
     assert.throws(() => deployWorkerRelease({ ...args, run: noRun, validate() { throw new Error('Release line rejected'); } }), /Release line rejected/);
     assert.throws(() => deployWorkerRelease({ ...args, run: noRun, readSource: () => unavailable }), /clean, identifiable/);
+    assert.throws(() => deployWorkerRelease({ ...args, run: noRun, workerConfig: undefined }), /verified production Worker configuration/);
     for (const extraArgs of [['--env', 'preview'], ['--define', 'fake'], ['--config', '/elsewhere']]) {
         assert.throws(() => deployWorkerRelease({ ...args, run: noRun, extraArgs }), /overrides/);
-        assert.throws(() => workerReleaseArgs(clean, extraArgs), /overrides/);
+        assert.throws(() => workerReleaseArgs(clean, extraArgs, workerConfig), /overrides/);
     }
     for (const result of [{ status: 1 }, { status: null, error: new Error('could not start') }]) {
         assert.throws(() => deployWorkerRelease({ ...args, run: () => result }), /did not complete/);
@@ -208,7 +210,7 @@ test('guarded Pages command builds and deploys one clean main revision without o
     assert.equal(calls[3][0], 'npx');
     assert.deepEqual(calls[3][1], [
         'wrangler', 'pages', 'deploy', 'dist',
-        '--project-name', 'senior-resource-map',
+        '--project-name', 'carearound-app-sg',
         '--branch', 'main',
         '--commit-hash', releaseRevision,
         '--commit-dirty=false',
