@@ -1,4 +1,4 @@
-import { and, asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 
 import { getDb } from '../db/index.js';
@@ -20,6 +20,7 @@ import {
     resolvePersonalPlaceUpdateLocation,
     updatePersonalPlace,
 } from './personalPlacesController.js';
+import { executeAtomicBatch } from '../utils/atomicWrites.js';
 import { ensureBoundarySchema } from '../utils/boundarySchema.js';
 import { resolvePersonalPlaceLocation } from '../utils/personalPlaceLocation.js';
 import { detachAnnotationResourceFromMap } from '../utils/mapAnnotationResources.js';
@@ -111,6 +112,7 @@ const updateMyMapAssetNotesBodySchema = z.object({
     resourceType: z.enum(['hard', 'soft']),
     resourceId: positiveIntValueSchema('Resource id'),
     notes: z.array(mapAssetNoteInputSchema).max(20).optional(),
+    expectedNotesUpdatedAt: z.string().datetime({ offset: true }).nullable().optional(),
     privateNote: optionalTextSchema(MY_MAP_NOTE_MAX_LENGTH),
     handoffNote: optionalTextSchema(MY_MAP_NOTE_MAX_LENGTH),
 });
@@ -195,6 +197,7 @@ function normalizeNoteItems(body = {}) {
     if (Array.isArray(body.notes)) {
         return body.notes
             .map((note, index) => ({
+                id: note?.id,
                 text: normalizeNote(note?.text),
                 isShared: Boolean(note?.isShared),
                 sortOrder: index,
@@ -556,6 +559,17 @@ async function touchMap(db, mapId) {
     await db.update(myMaps)
         .set({ updatedAt: new Date() })
         .where(eq(myMaps.id, mapId));
+}
+
+// Read the clock during the write. A delayed save must remain visible to the
+// browser, which compares the edit and publication timestamps in milliseconds.
+function touchMapAfterSave(db, mapId) {
+    return db.update(myMaps).set({
+        updatedAt: sql`greatest(
+            clock_timestamp() AT TIME ZONE 'UTC',
+            date_trunc('milliseconds', greatest(${myMaps.updatedAt}, ${myMaps.shareUpdatedAt})) + interval '1 millisecond'
+        )`,
+    }).where(eq(myMaps.id, mapId));
 }
 
 async function persistShareSnapshot(db, mapId, shareToken, snapshot, timestamp = new Date()) {
@@ -972,6 +986,18 @@ export async function addAssetToMyMap(db, user, mapId, body, resolutionContext =
     return serializeMyMapAssetRecord(createdAsset);
 }
 
+function mapNotesConflict() {
+    const error = createHttpError(409, 'Map notes changed. Reopen the notes before saving.');
+    error.code = 'map_notes_conflict';
+    return error;
+}
+
+function sameMapNoteContents(requested, stored) {
+    // Newly submitted notes can still lack their assigned IDs after a lost response.
+    return requested.length === stored.length && requested.every((note, i) =>
+        (note.id == null || note.id === stored[i].id) && note.text === stored[i].text && note.isShared === stored[i].isShared);
+}
+
 export async function updateMyMapAssetNotes(db, user, mapId, body) {
     assertDirectoryUser(user);
     const assetRef = parseAssetRef(body);
@@ -981,71 +1007,116 @@ export async function updateMyMapAssetNotes(db, user, mapId, body) {
 
     await requireOwnedMap(db, user.id, mapId);
 
+    const ownedMap = sql`EXISTS (SELECT 1 FROM ${myMaps} m WHERE m.id = ${mapId} AND m.user_id = ${user.id})`;
+    const orderedNotes = { notes: { orderBy: [asc(myMapAssetNotes.sortOrder), asc(myMapAssetNotes.id)] } };
     const existing = await db.query.myMapAssets.findFirst({
         where: and(
             eq(myMapAssets.mapId, mapId),
             eq(myMapAssets.resourceType, assetRef.resourceType),
-            eq(myMapAssets.resourceId, assetRef.resourceId)
+            eq(myMapAssets.resourceId, assetRef.resourceId),
+            ownedMap,
         ),
+        with: orderedNotes,
     });
 
     if (!existing) {
         throw createHttpError(404, 'Map resource not found');
     }
 
-    const nextNotes = normalizeNoteItems(body);
-    const timestamp = new Date();
-    const updateValues = {
-        privateNote: null,
-        handoffNote: null,
-        notesUpdatedAt: timestamp,
-    };
-
-    await db.update(myMapAssets)
-        .set(updateValues)
-        .where(
-            and(
-                eq(myMapAssets.mapId, mapId),
-                eq(myMapAssets.resourceType, assetRef.resourceType),
-                eq(myMapAssets.resourceId, assetRef.resourceId)
-            )
-        );
-
-    await db.delete(myMapAssetNotes)
-        .where(eq(myMapAssetNotes.mapAssetId, existing.id));
-
-    if (nextNotes.length > 0) {
-        await db.insert(myMapAssetNotes).values(
-            nextNotes.map((note) => ({
-                mapAssetId: existing.id,
-                noteText: note.text,
-                isShared: note.isShared,
-                sortOrder: note.sortOrder,
-                createdAt: timestamp,
-                updatedAt: timestamp,
-            }))
-        );
+    const ownedMembership = and(eq(myMapAssets.id, existing.id), eq(myMapAssets.mapId, mapId), ownedMap);
+    const requestedNotes = normalizeNoteItems(body);
+    const storedNotes = serializeMapAssetNoteItems(existing);
+    const previousTime = existing.notesUpdatedAt ? new Date(existing.notesUpdatedAt) : null;
+    if (sameMapNoteContents(requestedNotes, storedNotes)) {
+        // Old private/handoff columns still need real note IDs for Care Calendar.
+        if (storedNotes.every(note => note.id != null)) return serializeMyMapAssetRecord(existing);
+    } else {
+        // A client without a version can start a genuinely untouched list.
+        const expected = body.expectedNotesUpdatedAt;
+        const matchesVersion = expected === undefined
+            ? previousTime === null && storedNotes.length === 0
+            : (expected === null ? null : new Date(expected).getTime()) === (previousTime?.getTime() ?? null);
+        if (!matchesVersion) throw mapNotesConflict();
     }
 
-    await touchMap(db, mapId);
+    const previous = new Map(existing.notes.map(note => [note.id, note]));
+    const retained = new Set();
+    for (const { id } of requestedNotes) {
+        if (id == null) continue;
+        if (!previous.has(id) || retained.has(id)) throw mapNotesConflict();
+        retained.add(id);
+    }
 
-    const updated = await db.query.myMapAssets.findFirst({
-        where: and(
-            eq(myMapAssets.mapId, mapId),
-            eq(myMapAssets.resourceType, assetRef.resourceType),
-            eq(myMapAssets.resourceId, assetRef.resourceId)
-        ),
-        with: {
-            notes: {
-                orderBy: [asc(myMapAssetNotes.sortOrder), asc(myMapAssetNotes.id)],
-            },
-        },
+    // An interrupted acknowledgement can leave new notes without their assigned IDs.
+    // Match identical content once, reserving all explicitly supplied IDs first.
+    const nextNotes = requestedNotes.map(note => {
+        if (note.id != null) return note;
+        const match = existing.notes.find(old => !retained.has(old.id) && old.noteText === note.text && old.isShared === note.isShared);
+        if (!match) return note;
+        retained.add(match.id);
+        return { ...note, id: match.id };
     });
 
-    return serializeMyMapAssetRecord(updated || {
-        ...existing,
-        ...updateValues,
-    });
+    const timestamp = new Date(Math.max(Date.now(), (previousTime?.getTime() ?? 0) + 1));
+    // Lock the exact version we reconciled. A zero count aborts the entire Neon
+    // HTTP batch on a competing save or a removed membership, before any writes.
+    const writes = [db.execute(sql`
+        SELECT 1 / count(*)::integer FROM (
+            SELECT a.id FROM ${myMapAssets} a JOIN ${myMaps} m ON m.id = a.map_id
+            WHERE a.id = ${existing.id} AND m.id = ${mapId} AND m.user_id = ${user.id}
+                AND date_trunc('milliseconds', a.notes_updated_at)
+                IS NOT DISTINCT FROM ${previousTime?.toISOString() ?? null}::timestamp
+            FOR UPDATE OF a, m
+        ) AS locked_membership
+    `), db.update(myMapAssets).set({ privateNote: null, handoffNote: null, notesUpdatedAt: timestamp })
+        .where(eq(myMapAssets.id, existing.id))];
+
+    const removed = existing.notes.filter(note => !retained.has(note.id)).map(note => note.id);
+    if (removed.length) {
+        writes.push(db.delete(myMapAssetNotes).where(and(
+            eq(myMapAssetNotes.mapAssetId, existing.id), inArray(myMapAssetNotes.id, removed),
+        )));
+    }
+
+    const additions = [];
+    for (const { id, text, isShared, sortOrder } of nextNotes) {
+        const values = { noteText: text, isShared, sortOrder, updatedAt: timestamp };
+        if (id == null) {
+            additions.push({ ...values, mapAssetId: existing.id, createdAt: timestamp });
+        } else {
+            const old = previous.get(id);
+            if (old.noteText !== text || old.isShared !== isShared || old.sortOrder !== sortOrder) {
+                writes.push(db.update(myMapAssetNotes).set(values).where(and(
+                    eq(myMapAssetNotes.mapAssetId, existing.id), eq(myMapAssetNotes.id, id),
+                )));
+            }
+        }
+    }
+    if (additions.length) writes.push(db.insert(myMapAssetNotes).values(additions));
+    writes.push(touchMapAfterSave(db, mapId));
+    writes.push(db.query.myMapAssets.findFirst({
+        where: ownedMembership,
+        with: orderedNotes,
+    }));
+
+    try {
+        const results = await executeAtomicBatch(db, writes, 'map note save');
+        return serializeMyMapAssetRecord(results.at(-1));
+    } catch (error) {
+        if (error.code === '22012' || error.cause?.code === '22012') {
+            const latest = await db.query.myMapAssets.findFirst({
+                with: orderedNotes,
+                where: ownedMembership,
+            });
+            if (!latest || (latest.notesUpdatedAt?.getTime() ?? null) !== (previousTime?.getTime() ?? null)) {
+                if (latest && sameMapNoteContents(requestedNotes, serializeMapAssetNoteItems(latest))) {
+                    return serializeMyMapAssetRecord(latest);
+                }
+                throw mapNotesConflict();
+            }
+        }
+        throw error;
+    }
 }
 
 export async function updateMyMapAssetShortDescriptor(db, user, mapId, body) {
@@ -1083,51 +1154,58 @@ export async function updateMyMapAssetShortDescriptor(db, user, mapId, body) {
     const shortDescriptor = firstShortDescriptor?.text || null;
     const shortDescriptorTextColor = firstShortDescriptor?.textColor || null;
     const shortDescriptorHighlightColor = firstShortDescriptor?.highlightColor || null;
-    await db.update(myMapAssets)
-        .set({
-            shortDescriptor,
-            shortDescriptorTextColor,
-            shortDescriptorHighlightColor,
-        })
-        .where(and(
-            eq(myMapAssets.mapId, mapId),
-            eq(myMapAssets.resourceType, assetRef.resourceType),
-            eq(myMapAssets.resourceId, assetRef.resourceId)
-        ));
-    await db.delete(myMapAssetShortDescriptors)
-        .where(eq(myMapAssetShortDescriptors.mapAssetId, existing.id));
-    if (nextShortDescriptors.length > 0) {
-        await db.insert(myMapAssetShortDescriptors).values(
-            nextShortDescriptors.map((descriptor, index) => ({
-                mapAssetId: existing.id,
-                descriptorText: descriptor.text,
-                textColor: descriptor.textColor,
-                highlightColor: descriptor.highlightColor,
-                sortOrder: index,
-                updatedAt: new Date(),
-            }))
-        );
+    const timestamp = new Date();
+    // Serialize edits to this membership and retain its owner until the batch commits.
+    const writes = [db.execute(sql`
+        SELECT 1 / count(*)::integer FROM (
+            SELECT a.id FROM ${myMapAssets} a JOIN ${myMaps} m ON m.id = a.map_id
+            WHERE a.id = ${existing.id} AND m.id = ${mapId} AND m.user_id = ${user.id}
+            FOR UPDATE OF a, m
+        ) AS owned_membership
+    `)];
+    if (!Array.isArray(body.shortDescriptors)) {
+        // Legacy callers edit only line one. Their inferred colours and remaining
+        // lines are valid only while the source rows still match. Replacement
+        // assigns fresh row IDs, so compare them after acquiring the write lock.
+        const observedIds = (existing.shortDescriptors || []).map(row => row.id);
+        writes.push(db.execute(sql`
+            SELECT 1 / count(*)::integer FROM ${myMapAssets} a
+            WHERE a.id = ${existing.id}
+                AND a.short_descriptor IS NOT DISTINCT FROM ${existing.shortDescriptor ?? null}
+                AND a.short_descriptor_text_color IS NOT DISTINCT FROM ${existing.shortDescriptorTextColor ?? null}
+                AND a.short_descriptor_highlight_color IS NOT DISTINCT FROM ${existing.shortDescriptorHighlightColor ?? null}
+                AND (SELECT coalesce(jsonb_agg(id ORDER BY sort_order, id), '[]'::jsonb)
+                     FROM ${myMapAssetShortDescriptors} WHERE map_asset_id = a.id) = ${JSON.stringify(observedIds)}::jsonb
+        `));
     }
-    await touchMap(db, mapId);
+    writes.push(
+        db.update(myMapAssets).set({ shortDescriptor, shortDescriptorTextColor, shortDescriptorHighlightColor })
+            .where(eq(myMapAssets.id, existing.id)),
+        db.delete(myMapAssetShortDescriptors).where(eq(myMapAssetShortDescriptors.mapAssetId, existing.id)),
+    );
+    if (nextShortDescriptors.length) {
+        writes.push(db.insert(myMapAssetShortDescriptors).values(nextShortDescriptors.map((descriptor, sortOrder) => ({
+            mapAssetId: existing.id, descriptorText: descriptor.text, textColor: descriptor.textColor,
+            highlightColor: descriptor.highlightColor, sortOrder, updatedAt: timestamp,
+        }))));
+    }
+    writes.push(
+        touchMapAfterSave(db, mapId),
+        db.query.myMapAssets.findFirst({
+            where: eq(myMapAssets.id, existing.id),
+            with: { shortDescriptors: { orderBy: [asc(myMapAssetShortDescriptors.sortOrder), asc(myMapAssetShortDescriptors.id)] } },
+        }),
+    );
 
-    const updated = await db.query.myMapAssets.findFirst({
-        where: eq(myMapAssets.id, existing.id),
-        with: {
-            shortDescriptors: {
-                orderBy: [
-                    asc(myMapAssetShortDescriptors.sortOrder),
-                    asc(myMapAssetShortDescriptors.id),
-                ],
-            },
-        },
-    });
-    return serializeMyMapAssetRecord(updated || {
-        ...existing,
-        shortDescriptor,
-        shortDescriptorTextColor,
-        shortDescriptorHighlightColor,
-        shortDescriptors: nextShortDescriptors,
-    });
+    try {
+        const results = await executeAtomicBatch(db, writes, 'map short-description save');
+        return serializeMyMapAssetRecord(results.at(-1));
+    } catch (error) {
+        if (error.code === '22012' || error.cause?.code === '22012') {
+            throw createHttpError(409, 'Map descriptions changed. Reopen the resource before saving.');
+        }
+        throw error;
+    }
 }
 
 export async function updateMyMapPersonalPlaceShortDescriptor(db, user, mapId, personalPlaceId, body) {
@@ -1556,6 +1634,7 @@ export const patchMyMapAssetNotes = async (c) => {
         const item = await updateMyMapAssetNotes(db, user, mapId, body);
         return c.json(item);
     } catch (err) {
+        if (err.code === 'map_notes_conflict') return c.json({ error: err.message, code: err.code }, 409);
         console.error('patchMyMapAssetNotes Error:', err);
         return c.json({ error: err.message || 'Failed to update map resource notes' }, err.status || 500);
     }

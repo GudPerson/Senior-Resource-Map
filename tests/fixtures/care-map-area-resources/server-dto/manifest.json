@@ -1,11 +1,11 @@
 {
   "boundary": "Genuine serialized controller DTOs built from fictional in-memoryDB; exact DTOs through unchanged client buildDirectoryPresentation in default and v2-cards; no production records or network",
   "sourceTest": "server/test/myMapsController.test.js \u2014 serialized scoped server DTOs",
-  "sourceTestSha256": "8a5181ead86c2f45dfa0e35e9a3b1b395c2095a59c7884b6512fa416ca700eec",
+  "sourceTestSha256": "bb6f5d2417ffcc0d515063a0a86c798004ae305f438e88fded0a490c2daa4558",
   "runtime": {
     "server/src/utils/mapLocationScope.js": "e9d3fdca45c8d14ad595502fb6f3d4f229528ca33cce818adc496d8d211b32c8",
     "server/src/utils/myMapDirectory.js": "0fd0c23abcd10085d21f92fcb131ec1d0f2646dc9e6bdd9b884d6554066fd131",
-    "server/src/controllers/myMapsController.js": "39d91c998918ec373f503b1b0040360425f1c06aaafb6d59f93bdd4bb3ab0d51",
+    "server/src/controllers/myMapsController.js": "ac98fc760d5d537af1684b3b027409cfb4a8e2b701470e93401b93d311235dc5",
     "server/src/controllers/sharedMapsController.js": "1187f3779709a9c1f7a1d6f7f31cc267029d4ff456146aedd480bf85f7be17b1",
     "client/src/lib/directoryPresentation.js": "a9b498b8529513551a321c466a8e67dd70095730adfe3f67da3d6bb437ca716f"
   },
@@ -29,7 +29,11 @@
   },
   "sourceIdentity": {
     "baseRevision": "07d4ed0489cb15cf7f906c7097c8b73e690ba3c8",
-    "state": "Uncommitted reviewed regional-discovery working tree; exact producer/runtime bytes below, not a claim these changes exist in the base commit."
+    "state": "Uncommitted reviewed regional-discovery working tree; exact producer/runtime bytes below, not a claim these changes exist in the base commit.",
+    "mapSavePort": {
+      "baseRevision": "c20e7228d706a454d2e2d62c277b502eff6f6993",
+      "reason": "Recaptured all 4 area-resource and 12 regional-discovery fictional responses on the production application base and the save-fix port. Compared every field, allowing only generated timestamps, share tokens and revision IDs, with their references checked. Kept the original response files."
+    }
   },
   "serialization": {
     "command": "CAREAROUND_SCOPE_DTO_CAPTURE_DIR=ABS_NEW_DIRECTORY node --test --test-name-pattern='serialized scoped server DTOs' server/test/myMapsController.test.js",

@@ -1,3 +1,14 @@
+## 9 December 2026 — Local port of both map save fixes to the production application source
+
+Base `c20e7228d706a454d2e2d62c277b502eff6f6993` supplied the application code for the [December 7 protected publication](https://github.com/GudPerson/carearound-help-publisher/actions/runs/47681164722) at `c668eea81f5db3efa6cf0508168e8d800176eead`. The reference fixes came from `995ca6e1579dc2bc29e30cda1f97953b6420fe5f` in candidate `72a2d4ad27d5edb4451f2ef0f5251612f9d4b1fd`.
+
+- Open a catalogue resource in two tabs using the same fictional owner. Save in the first, then submit a different note from the second. The server must preserve the first save, its sharing choices, stable note IDs and linked appointments. The second tab must keep its draft and allow reading the saved version without writing. Personal-place edits use the revision captured when the draft opened. Identical retries after a lost acknowledgement must preserve IDs and perform no extra writes. A change of owner during a note save or retry must prevent access by the former owner.
+- Replace both lines of a resource's short description and interrupt the database transaction after its first changes. The saved text, styles, ordering and map timestamps must survive intact. A successful replacement must update the map and its descriptions together.
+
+Both failures reproduced on the clean application base using fictional data. The port passed 87 focused server tests, 42 client unit checks, 85 browser checks for catalogue and personal-place notes, and nine notes export cases. The four area-resource and twelve regional-discovery response fixtures matched the frozen responses after verification of generated IDs and timestamps. Reproduce server coverage with `node --test server/test/mapAssetNotesPersistence.test.js server/test/mapAssetShortDescriptionPersistence.test.js server/test/myMapsController.test.js`. The browser scenarios are in `tests/browser/care-map-mobile-notes.mjs`, `personal-place-map-notes.mjs` and `care-map-notes-export.mjs`. All checks apply to the local review patch.
+
+For eventual release, the API must accept the versioned save before the updated editor uses it. Previously open tabs that omit the version must reload before changing an existing catalogue note. The protected publisher must carry forward the current private Help publication.
+
 ## 19 November 2026 — Whole-area address search — LOCAL, NOT DEPLOYED
 
 The selected saved boundary can now use the existing Addresses / postal codes controls when an ordinary address query exceeds its workload limit. Only a validated typed workload rejection starts the separate read-only scan. It preserves the exact boundary, holes, multipart geometry, individual address rows and source order. Each request remains bounded; the existing Nearby and ordinary-area limits and Boundary jobs are unchanged. The catalogue resource timeout release below is a separate completed release.
