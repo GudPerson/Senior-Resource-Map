@@ -1641,6 +1641,9 @@ export default function MyMapDetailPage() {
         applySavedAssetsSnapshot,
     } = useSavedAssets();
     const currentMapCacheKey = getMyMapDetailCacheKey(user, mapId);
+    const notesContext = useMemo(() => ({ key: currentMapCacheKey }), [currentMapCacheKey]);
+    const activeNotesContextRef = useRef(notesContext);
+    activeNotesContextRef.current = notesContext;
     const activeImportContextRef = useRef(currentMapCacheKey);
     activeImportContextRef.current = currentMapCacheKey;
     const [directory, setDirectory] = useState(() => getCachedMyMapDetail(user, mapId));
@@ -3590,20 +3593,34 @@ export default function MyMapDetailPage() {
         }
     }
 
+    function applyConfirmedResourceNotes(row, notes, errorMessage) {
+        if (activeNotesContextRef.current !== notesContext || !Array.isArray(notes?.items) || notes.unavailable) {
+            throw new Error(errorMessage);
+        }
+        const versionValid = row.resourceType === 'personal_place'
+            ? Number.isSafeInteger(notes.revision) && notes.revision >= 0
+            : notes.notesUpdatedAt === null || (typeof notes.notesUpdatedAt === 'string' && Number.isFinite(Date.parse(notes.notesUpdatedAt)));
+        if (!versionValid) throw new Error(errorMessage);
+        setDirectory(current => activeNotesContextRef.current === notesContext && current?.id === directory.id
+            ? applyResourceNotesToDirectory(current, row.resourceType, row.resourceId, notes) : current);
+    }
+
+    async function handleLoadResourceNotes(row) {
+        if (activeNotesContextRef.current !== notesContext) throw new Error(t('failedLoadMap'));
+        const latest = await api.getMyMap(directory.id, { cache: 'no-store' });
+        const rows = row.resourceType === 'personal_place' ? latest?.personalPlaces : latest?.assets;
+        const saved = rows?.find(item => item.resourceType === row.resourceType && Number(item.resourceId) === Number(row.resourceId));
+        if (latest?.id !== directory.id || !saved) throw new Error(t('failedLoadMap'));
+        applyConfirmedResourceNotes(row, saved.notes, t('failedLoadMap'));
+    }
+
     async function handleUpdateResourceNotes(row, notes, options = {}) {
-        if (!directory || !row?.resourceType || !row?.resourceId || row.notes?.unavailable) throw new Error(t('failedSaveMapNotes'));
+        if (!directory || activeNotesContextRef.current !== notesContext || !row?.resourceType || !row?.resourceId || row.notes?.unavailable) throw new Error(t('failedSaveMapNotes'));
         setActionError('');
         const updated = row.resourceType === 'personal_place'
-            ? await api.updateMyMapPersonalPlaceNotes(directory.id, row.resourceId, { ...notes, revision: row.notes?.revision || 0 }, options)
+            ? await api.updateMyMapPersonalPlaceNotes(directory.id, row.resourceId, notes, options)
             : await api.updateMyMapAssetNotes(directory.id, row.resourceType, row.resourceId, notes, options);
-        if (row.resourceType === 'personal_place' && (!Number.isSafeInteger(updated?.notes?.revision) || !Array.isArray(updated.notes.items))) {
-            throw new Error(t('failedSaveMapNotes'));
-        }
-        const nextNotes = updated?.notes || {
-            items: notes.notes || [],
-            notesUpdatedAt: new Date().toISOString(),
-        };
-        setDirectory((current) => applyResourceNotesToDirectory(current, row.resourceType, row.resourceId, nextNotes));
+        applyConfirmedResourceNotes(row, updated?.notes, t('failedSaveMapNotes'));
         return updated;
     }
 
@@ -4574,6 +4591,7 @@ export default function MyMapDetailPage() {
                         ? handleEditResourceShortDescription
                         : null}
                     onUpdateResourceNotes={handleUpdateResourceNotes}
+                    onLoadResourceNotes={handleLoadResourceNotes}
                     onUpdateResourceImages={handleUpdateResourceImages}
                     annotationResourceInteraction={annotationActivation.resourceCardInteraction}
                     onMapClick={personalPlacePickerActive ? handlePersonalPlaceMapClick : null}
@@ -4914,6 +4932,7 @@ export default function MyMapDetailPage() {
                                     ? handleEditResourceShortDescription
                                     : null}
                                 onUpdateResourceNotes={handleUpdateResourceNotes}
+                                onLoadResourceNotes={handleLoadResourceNotes}
                                 onUpdateResourceImages={handleUpdateResourceImages}
                                 highlightPlaceKey={activePlaceKey}
                                 highlightPlaceKeys={activePlaceKeys}

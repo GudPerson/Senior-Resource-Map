@@ -35,6 +35,7 @@ export default function MyMapV2PreviewScaffold({
     onEditPersonalPlace,
     onEditResourceShortDescription,
     onUpdateResourceNotes,
+    onLoadResourceNotes,
     onUpdateResourceImages,
     annotationResourceInteraction = null,
     onHoverPlaceStart,
@@ -239,6 +240,7 @@ export default function MyMapV2PreviewScaffold({
                         onEditPersonalPlace={onEditPersonalPlace}
                         onEditResourceShortDescription={onEditResourceShortDescription}
                         onUpdateResourceNotes={onUpdateResourceNotes}
+                        onLoadResourceNotes={onLoadResourceNotes}
                 onUpdateResourceImages={onUpdateResourceImages}
                         annotationResourceInteraction={annotationResourceInteraction}
                         highlightPlaceKey={activePlaceKey}

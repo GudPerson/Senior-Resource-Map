@@ -125,6 +125,21 @@ try {
     assert.ok((await page.getByRole('dialog').innerText()).includes('A second private note.'));
     assert.equal((await images.read(mapId)).document.entries[0].images.length, 1);
     report.cases.push('Retry and back/reopen persist multiple notes without losing the image');
+    await page.getByRole('button', { name: 'Add another note', exact: true }).click();
+    await page.getByRole('dialog').locator('textarea').last().fill('Older private draft to copy.');
+    const previous = (await repo.read(mapId)).document.entries[0];
+    const remoteText = 'Newer private personal-place note.';
+    await repo.replace(mapId, 71, { revision: previous.revision, notes: [{ text: remoteText }] });
+    await page.getByRole('button', { name: 'Close map notes', exact: true }).click();
+    const localCopy = page.getByLabel('Your unsaved notes', { exact: true });
+    await localCopy.getByText('Older private draft to copy.').waitFor({ timeout: 3000 });
+    const beforeRead = report.writes.length;
+    await page.getByRole('button', { name: 'Load current saved notes', exact: true }).click();
+    await page.getByRole('dialog').getByText(remoteText, { exact: true }).waitFor();
+    await localCopy.getByText('Older private draft to copy.').waitFor();
+    assert.equal(report.writes.length, beforeRead);
+    assert.equal((await repo.read(mapId)).document.entries[0].items[0].text, remoteText);
+    report.cases.push('Conflicting close preserves the private draft beside current saved notes without another write');
     assert.deepEqual(report.errors, []);
     console.log(JSON.stringify(report, null, 2));
 } catch (error) {

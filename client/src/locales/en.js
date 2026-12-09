@@ -992,6 +992,11 @@ export const enDictionary = {
     clientHandoffNote: 'Note to share',
     clientHandoffNotePlaceholder: 'Practical guidance the client or caregiver can see if shared.',
     saveNotes: 'Save notes',
+    unsavedMapNotes: "Your unsaved notes",
+    mapNoteConflictHelp: "These notes changed elsewhere. Copy any edits you want to keep into the current saved notes.",
+    reviewUnsavedNotes: "Review unsaved notes",
+    loadCurrentMapNotes: "Load current saved notes",
+    dismissUnsavedNotes: "Dismiss unsaved copy",
     failedSaveMapNotes: 'Failed to save notes.',
 
     // Shared maps

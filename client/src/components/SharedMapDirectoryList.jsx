@@ -3,6 +3,7 @@ import { Link, useLocation } from 'react-router-dom';
 
 import { useAuth } from '../contexts/AuthContext.jsx';
 import MapNoteImages from './MapNoteImages.jsx';
+import { MapNoteConflictPanel, MapNoteRecoveryProvider, useMapNoteRecovery } from './MapNoteConflictRecovery.jsx';
 import MapNotesResourceList from './MapNotesResourceList.jsx';
 import MapFirstWorkspace from './MapFirstWorkspace.jsx';
 import OwnerMapWorkspace from './OwnerMapWorkspace.jsx';
@@ -407,13 +408,21 @@ function useMobileMapOverscrollLock(enabled) {
     }, [enabled]);
 }
 
+function getNotesVersion(row, notes = row?.notes) {
+    return row?.resourceType === 'personal_place' ? notes?.revision : notes?.notesUpdatedAt;
+}
+
 function ResourceNotesEditor({
     row,
     onUpdateResourceNotes,
     onRegisterFlush,
 }) {
     const { t } = useLocale();
+    const { remember: rememberConflict, register: registerRecoveryDraft } = useMapNoteRecovery() || {};
     const rowKey = getRowAssetKey(row);
+    const remoteVersion = getNotesVersion(row);
+    const draftBaseRef = useRef(remoteVersion);
+    const conflictRef = useRef(false);
     const remoteSignature = buildMapNotesAutosaveSignature(normalizeNoteItems(row?.notes));
     const [drafts, setDrafts] = useState(() => buildNoteDrafts(row ? [row] : []));
     const [saveState, setSaveState] = useState('idle');
@@ -428,12 +437,13 @@ function ResourceNotesEditor({
     const onUpdateResourceNotesRef = useRef(onUpdateResourceNotes);
     const noteTextareaRefs = useRef({});
     const saveInFlightRef = useRef(false);
-    const queuedSaveRef = useRef(false);
+    const keepaliveSaveRef = useRef(false);
     const draftChangedRef = useRef(false);
     const immediateSaveRef = useRef(false);
     const hasUnsavedDraftRef = useRef(false);
     const latestDraftSignatureRef = useRef(remoteSignature);
     const savePromiseRef = useRef(null);
+    const noteAcknowledgementRef = useRef(null);
 
     rowRef.current = row;
     onUpdateResourceNotesRef.current = onUpdateResourceNotes;
@@ -446,55 +456,64 @@ function ResourceNotesEditor({
 
     const flushDraftChanges = useCallback(async (options = {}) => {
         if (!rowRef.current || !onUpdateResourceNotesRef.current) return true;
-        const { keepalive = false } = options;
+        if (conflictRef.current) return false;
+        if (options.keepalive) keepaliveSaveRef.current = true;
+        if (savePromiseRef.current) return savePromiseRef.current;
 
-        if (saveInFlightRef.current) {
-            queuedSaveRef.current = true;
-            try {
-                await savePromiseRef.current;
-            } catch {
-                // The active saver will surface the error in the editor.
+        const saveRow = rowRef.current;
+        const saveRowKey = getRowAssetKey(rowRef.current);
+        const saveLatestDraft = async () => {
+            while (activeRowKeyRef.current === saveRowKey) {
+                const currentRow = rowRef.current;
+                if (getRowAssetKey(currentRow) !== saveRowKey) break;
+                const submitted = getCurrentDraftNotes();
+                const saveSignature = buildMapNotesAutosaveSignature(submitted);
+                if (!hasUnsavedDraftRef.current && latestDraftSignatureRef.current === saveSignature) break;
+
+                setSaveState('saving');
+                setError('');
+                if (draftBaseRef.current === undefined) {
+                    // A partial owner response cannot establish a safe base for overwriting notes.
+                    conflictRef.current = true;
+                    rememberConflict?.(saveRow, submitted);
+                    return false;
+                }
+                const lastAcknowledgement = noteAcknowledgementRef.current;
+                const payload = buildMapNotesSavePayload(submitted,
+                    lastAcknowledgement?.rowKey === saveRowKey ? lastAcknowledgement : null);
+                if (currentRow.resourceType === 'personal_place') payload.revision = draftBaseRef.current;
+                else payload.expectedNotesUpdatedAt = draftBaseRef.current;
+                const result = await onUpdateResourceNotesRef.current(currentRow, payload, { keepalive: keepaliveSaveRef.current });
+                if (activeRowKeyRef.current !== saveRowKey || getRowAssetKey(rowRef.current) !== saveRowKey) break;
+                draftBaseRef.current = getNotesVersion(currentRow, result.notes);
+                if (currentRow.resourceType !== 'personal_place') {
+                    noteAcknowledgementRef.current = { rowKey: saveRowKey, submitted, savedItems: result?.notes?.items };
+                }
+                if (latestDraftSignatureRef.current !== saveSignature) continue;
+                hasUnsavedDraftRef.current = false;
+                setSaveState('saved');
+                break;
             }
-            return flushDraftChanges(options);
-        }
-
-        const saveRowRef = rowRef.current;
-        const payload = buildMapNotesSavePayload(getCurrentDraftNotes());
-        const saveSignature = buildMapNotesAutosaveSignature(payload);
-        if (!hasUnsavedDraftRef.current && latestDraftSignatureRef.current === saveSignature) {
             return true;
-        }
+        };
 
-        queuedSaveRef.current = false;
         saveInFlightRef.current = true;
-        setSaveState('saving');
-        setError('');
-
-        try {
-            const savePromise = onUpdateResourceNotesRef.current(saveRowRef, payload, { keepalive });
-            savePromiseRef.current = savePromise;
-            await savePromise;
-            const hasNewerDraft = latestDraftSignatureRef.current !== saveSignature;
-            const shouldSaveAgain = queuedSaveRef.current || hasNewerDraft;
-            if (shouldSaveAgain) {
-                hasUnsavedDraftRef.current = true;
-                return flushDraftChanges(options);
+        savePromiseRef.current = saveLatestDraft().catch((err) => {
+            if (err.status === 409 && ['map_notes_conflict', 'personal_place_notes_conflict'].includes(err.code)) {
+                conflictRef.current = true;
+                rememberConflict?.(saveRow, getCurrentDraftNotes());
             }
-            hasUnsavedDraftRef.current = false;
-            setSaveState('saved');
-            return true;
-        } catch (err) {
-            console.error(err);
             hasUnsavedDraftRef.current = true;
-            queuedSaveRef.current = false;
             setSaveState('error');
             setError(err.message || t('failedSaveMapNotes'));
             return false;
-        } finally {
+        }).finally(() => {
             saveInFlightRef.current = false;
+            keepaliveSaveRef.current = false;
             savePromiseRef.current = null;
-        }
-    }, [t]);
+        });
+        return savePromiseRef.current;
+    }, [t, rememberConflict]);
 
     useEffect(() => {
         draftsRef.current = drafts;
@@ -529,9 +548,12 @@ function ResourceNotesEditor({
         latestDraftSignatureRef.current = shouldReset ? remoteSignature : latestDraftSignatureRef.current;
 
         if (!shouldReset) return;
+        if (previousRowKey !== rowKey || (!hasUnsavedDraftRef.current && !saveInFlightRef.current)) {
+            draftBaseRef.current = remoteVersion;
+        }
 
         if (previousRowKey !== rowKey) {
-            queuedSaveRef.current = false;
+            noteAcknowledgementRef.current = null;
             hasUnsavedDraftRef.current = false;
             setSaveState('idle');
             setShowSaveStatus(false);
@@ -550,7 +572,10 @@ function ResourceNotesEditor({
         if (previousRowKey !== rowKey) {
             setPreviewNoteIds(buildDefaultPreviewNoteIds(nextDrafts, rowKey));
         }
-    }, [rowKey, remoteSignature]);
+    }, [rowKey, remoteSignature, remoteVersion]);
+
+    useEffect(() => registerRecoveryDraft?.(rowKey, () =>
+        hasUnsavedDraftRef.current ? getCurrentDraftNotes() : null), [registerRecoveryDraft, rowKey]);
 
     useEffect(() => {
         onRegisterFlush?.(flushDraftChanges);
@@ -891,6 +916,9 @@ function MapNotesOverlay({
     const selectedRow = selectedKey
         ? visibleRows.find((row) => getRowAssetKey(row) === selectedKey) || null
         : null;
+    const recovery = useMapNoteRecovery();
+    const conflict = recovery?.conflicts[selectedKey];
+    const needsReview = visibleRows.filter(row => recovery?.conflicts[getRowAssetKey(row)]);
     const summary = getMapNoteResourceSummary(visibleRows);
     const readonly = mode !== 'owner';
     const flushEditorRef = useRef(null);
@@ -966,7 +994,13 @@ function MapNotesOverlay({
         );
     }
 
-    if (!open) return null;
+    const reviewNotice = needsReview.length > 0 && <div role="alert" className="rounded-xl border border-amber-300 bg-amber-50 p-2 text-sm">
+        {needsReview.map(row => <div key={getRowAssetKey(row)}>
+            <strong>{row.name}</strong>{' '}
+            <button type="button" className="btn-ghost" onClick={() => onSelectResource(row)}>{t('reviewUnsavedNotes')}</button>
+        </div>)}
+    </div>;
+    if (!open) return reviewNotice ? <div className="fixed inset-x-3 bottom-3 z-[1400] sm:left-auto">{reviewNotice}</div> : null;
 
     return (
         <div
@@ -1021,10 +1055,12 @@ function MapNotesOverlay({
                 <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-5">
                     {selectedRow ? (
                         <>
+                        {conflict && <MapNoteConflictPanel key={selectedKey} row={selectedRow} conflict={conflict} recovery={recovery} />}
                         {readonly ? (
                             <ResourceNotesReadOnly row={selectedRow} />
-                        ) : (
+                        ) : (!conflict || conflict.loaded) && (
                             <ResourceNotesEditor
+                                key={selectedKey}
                                 row={selectedRow}
                                 onUpdateResourceNotes={onUpdateResourceNotes}
                                 onRegisterFlush={registerEditorFlush}
@@ -1038,6 +1074,7 @@ function MapNotesOverlay({
                             <p className="text-sm font-semibold leading-6 text-slate-500">
                                 {readonly ? t('mapNotesSharedListHelp') : t('mapNotesResourceListHelp')}
                             </p>
+                            {reviewNotice}
                             <MapNotesResourceList rows={visibleRows} recentPins={recentPins}
                                 query={searchQuery} onQueryChange={setSearchQuery} renderRow={renderResourceRow} />
                         </div>
@@ -4860,6 +4897,7 @@ function SharedMapDirectoryListContent({
 }
 
 export default function SharedMapDirectoryList(props) {
+    const { user } = useAuth();
     const { t } = useLocale();
     const editingCanvas = useOwnerMapEditingCanvas();
     const mapFirstPresentationEnabled = isMapFirstExperimentEnabled();
@@ -4871,9 +4909,12 @@ export default function SharedMapDirectoryList(props) {
     const ownerMapFirst = props.mode === 'owner' && props.layout !== 'print' && mapFirstView;
     const interaction = props.mode === 'owner' && props.layout !== 'print'
         ? props.annotationResourceInteraction || null : null;
-    const content = <SharedMapDirectoryListContent {...props} mapFirstView={mapFirstView}
+    const list = <SharedMapDirectoryListContent {...props} mapFirstView={mapFirstView}
         ownerWorkspace={mapFirstPresentationEnabled ? props.ownerWorkspace : null}
         mapFirstOpen={mapFirstOpen} onMapFirstOpenChange={setMapFirstOpen} />;
+    const content = props.mode === 'owner' && props.layout !== 'print' && user?.id
+        ? <MapNoteRecoveryProvider key={`${user.id}:${props.directory?.id}`} loadNotes={props.onLoadResourceNotes}>{list}</MapNoteRecoveryProvider>
+        : list;
     return <AnnotationResourceInteractionContext.Provider value={interaction}>
         {ownerMapFirst && !mapFirstOpen ? <button type="button" data-map-first-enter="true"
             onClick={() => setMapFirstOpen(true)}

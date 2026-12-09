@@ -709,7 +709,10 @@ test('map notes editor keeps typing local until the owner exits the note flow', 
 
     assert.doesNotMatch(editorSource, /scheduleAutosave/);
     assert.doesNotMatch(editorSource, /onBlur=\{\(\) => void flush/);
-    assert.match(editorSource, /onUpdateResourceNotesRef\.current\(saveRowRef, payload, \{ keepalive \}\)/);
+    assert.match(editorSource, /const saveRowKey = getRowAssetKey\(rowRef\.current\)/);
+    assert.match(editorSource, /const currentRow = rowRef\.current;\s*if \(getRowAssetKey\(currentRow\) !== saveRowKey\) break;/);
+    assert.match(editorSource, /if \(options\.keepalive\) keepaliveSaveRef\.current = true/);
+    assert.match(editorSource, /onUpdateResourceNotesRef\.current\(currentRow, payload, \{ keepalive: keepaliveSaveRef\.current \}\)/);
     assert.match(editorSource, /flushDraftChanges\(\{ keepalive: true \}\)/);
     assert.match(editorSource, /onRegisterFlush\?\.\(flushDraftChanges\)/);
     assert.match(overlaySource, /saveEditorBeforeExit/);

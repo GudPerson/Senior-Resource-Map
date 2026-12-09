@@ -135,3 +135,24 @@ test('mergeRemoteNotesWithStableDrafts uses remote identity for changed remote c
 
     assert.equal(merged[0].clientId, 'note-431');
 });
+
+test('queued catalogue note edits keep the IDs from their acknowledged save by local draft identity', () => {
+    const sent = [
+        { clientId: 'empty', text: ' ' },
+        { clientId: 'first', text: 'First note', isShared: false },
+        { clientId: 'deleted', text: 'Remove later', isShared: false },
+        { clientId: 'third', text: 'Third note', isShared: true },
+    ];
+    const serverItems = buildMapNotesSavePayload(sent).notes.map((note, i) => ({
+        ...note, id: 100 + i, sortOrder: i, updatedAt: '2026-11-20T00:00:00Z',
+    }));
+    const newer = [{ ...sent[3], text: 'Third edited', isShared: false }, { ...sent[1], text: 'First edited' },
+        { clientId: 'new', text: 'Fourth note' }];
+    const acknowledgement = { submitted: sent, savedItems: serverItems };
+    assert.deepEqual(buildMapNotesSavePayload(newer, acknowledgement).notes, [
+        { id: 102, text: 'Third edited', isShared: false }, { id: 100, text: 'First edited', isShared: false },
+        { text: 'Fourth note', isShared: false },
+    ]);
+    assert.deepEqual(buildMapNotesSavePayload(sent, acknowledgement).notes.map(note => note.id), [100,101,102]);
+    assert.deepEqual(buildMapNotesSavePayload(newer, { ...acknowledgement, savedItems: [] }), buildMapNotesSavePayload(newer));
+});

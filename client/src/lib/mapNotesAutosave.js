@@ -4,14 +4,31 @@ function normalizeNoteText(value) {
     return String(value ?? '').trim().slice(0, MAP_NOTE_MAX_LENGTH);
 }
 
-export function buildMapNotesSavePayload(notes = []) {
+export function buildMapNotesSavePayload(notes = [], acknowledgement) {
+    // The server returns nonblank notes in submission order. A queued draft may
+    // already have moved or changed, so carry only its assigned ID by clientId.
+    const idsByClientId = new Map();
+    if (Array.isArray(acknowledgement?.savedItems)) {
+        const submitted = acknowledgement.submitted.filter(note => normalizeNoteText(note?.text));
+        if (submitted.length === acknowledgement.savedItems.length) {
+            submitted.forEach((note, index) => {
+                const saved = acknowledgement.savedItems[index];
+                if (note.clientId && Number.isSafeInteger(saved?.id) && saved.id > 0
+                    && buildNoteContentSignature(note) === buildNoteContentSignature(saved)) {
+                    idsByClientId.set(note.clientId, saved.id);
+                }
+            });
+        }
+    }
+
     const normalizedNotes = (Array.isArray(notes) ? notes : [])
         .map((note) => {
             const text = normalizeNoteText(note?.text);
             if (!text) return null;
 
+            const id = note?.id || idsByClientId.get(note?.clientId);
             return {
-                ...(note?.id ? { id: note.id } : {}),
+                ...(id ? { id } : {}),
                 text,
                 isShared: Boolean(note?.isShared),
             };

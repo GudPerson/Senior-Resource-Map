@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { createMapNoteImageRepository } from '../src/utils/mapNoteImages.js';
 import { createPrivateMapMediaRepository } from '../src/utils/privateMapMedia.js';
 import { MapMediaBucket, png } from './helpers/mapAnnotationFixtures.js';
@@ -268,6 +269,9 @@ function createFakeDb({
 
     return {
         state,
+        // The local PostgreSQL fixtures verify the lock predicates and transaction rollback.
+        execute() { return []; },
+        async batch(queries) { return Promise.all(queries); },
         query: {
             myMaps: {
                 findMany: async () => state.maps.map((map) => attachAssets(state, map)),
@@ -577,10 +581,14 @@ function createFakeDb({
                         return {
                             where: async () => {
                                 if (!state.maps[0]) return [];
-                                state.maps[0] = {
-                                    ...state.maps[0],
-                                    ...values,
-                                };
+                                const updates = { ...values };
+                                if (updates.updatedAt?.queryChunks) {
+                                    assert.match(new PgDialect().sqlToQuery(updates.updatedAt).sql, /clock_timestamp\(\)/);
+                                    const prior = state.maps[0];
+                                    updates.updatedAt = new Date(Math.max(Date.now(),
+                                        (prior.updatedAt?.getTime() ?? 0) + 1, (prior.shareUpdatedAt?.getTime() ?? 0) + 1));
+                                }
+                                state.maps[0] = { ...state.maps[0], ...updates };
                                 return [state.maps[0]];
                             },
                         };
@@ -2369,11 +2377,11 @@ test('scoped publication marker with empty flags cannot bypass current venue pri
 
 test('scoped membership survives legacy notes and descriptor updates which omit venue scope', async () => {
     const { db } = scopedOfferingFixture();
-    await getMyMapDetail(db, DEFAULT_USER, 3, DEFAULT_CONTEXT);
+    const opened = await getMyMapDetail(db, DEFAULT_USER, 3, DEFAULT_CONTEXT);
     const snapshot = JSON.stringify(db.state.mapAssets[0].snapshot);
     const saved = JSON.stringify(db.state.favorites);
     await updateMyMapAssetNotes(db, DEFAULT_USER, 3, { resourceType: 'soft', resourceId: 9001,
-        notes: [{ text: 'New private note', isShared: false }] });
+        expectedNotesUpdatedAt: opened.assets[0].notes.notesUpdatedAt, notes: [{ text: 'New private note', isShared: false }] });
     await updateMyMapAssetShortDescriptor(db, DEFAULT_USER, 3, { resourceType: 'soft', resourceId: 9001,
         shortDescriptor: 'New map-only description' });
     assert.equal(JSON.stringify(db.state.mapAssets[0].snapshot), snapshot);

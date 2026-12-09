@@ -44,10 +44,10 @@ let lastPage;
 
 async function fixture(context) {
     const mapId = 91261013, ownerId = 7, bucket = new MapMediaBucket(), repo = createMapNoteImageRepository(bucket, ownerId);
-    let annotations = [], annotationRevision = 0, textSaves = 0, shared = null, owner = true;
+    let annotations = [], annotationRevision = 0, textSaves = 0, nextNoteId = 500, shared = null, owner = true;
     const row = { rowKey: 'hard-11', assetKey: 'hard-11', resourceType: 'hard', resourceId: 11, name: 'Fictional resource',
         subCategory: 'Active Ageing Centre', bucket: 'Active Ageing Centre', address: 'Fictional test address', status: 'available',
-        detailPath: '/resource/hard/11', saveEligible: true, notes: { items: [] }, mapShortDescriptors: [] };
+        detailPath: '/resource/hard/11', saveEligible: true, notes: { items: [], notesUpdatedAt: null }, mapShortDescriptors: [] };
     const pin = { pinKey: 'fictional-place', placeKey: 'fictional-place', title: row.name, lat: 1.3, lng: 103.85,
         curatedCount: 1, previewResourceNames: [row.name] };
     const directory = { id: mapId, name: 'Fictional mobile Care Map', description: '', updatedAt: new Date().toISOString(),
@@ -89,7 +89,15 @@ async function fixture(context) {
         }
         if (url.pathname.endsWith(`/my-maps/${mapId}/assets/hard/11/notes`)) {
             const input = request.postDataJSON(); textSaves++;
-            row.notes = { ...row.notes, items: input.notes.map((item, index) => ({ ...item, id: 500 + textSaves + index })), notesUpdatedAt: new Date().toISOString() };
+            const sameNotes = input.notes.length === row.notes.items.length && input.notes.every((note, i) => {
+                const saved = row.notes.items[i];
+                return (note.id === undefined || note.id === saved.id) && note.text === saved.text && note.isShared === saved.isShared;
+            });
+            if (sameNotes) return route.fulfill({ json: row });
+            if (input.expectedNotesUpdatedAt !== undefined && input.expectedNotesUpdatedAt !== (row.notes.notesUpdatedAt ?? null)) {
+                return route.fulfill({ status: 409, json: { code: 'map_notes_conflict', error: 'Notes changed.' } });
+            }
+            row.notes = { ...row.notes, items: input.notes.map(item => ({ ...item, id: item.id ?? ++nextNoteId })), notesUpdatedAt: new Date().toISOString() };
             report.writes.push({ method, path: url.pathname }); return route.fulfill({ json: { ...row } });
         }
         if (url.pathname.endsWith(`/my-maps/${mapId}/share`)) {
@@ -118,7 +126,7 @@ async function fixture(context) {
         if (url.hostname.includes('onemap.gov.sg')) return route.fulfill({ body: png(245, 245), contentType: 'image/png' });
         report.blocked.push(url.hostname); return route.abort();
     });
-    return { mapId, bucket, repo, annotations: () => structuredClone(annotations), textSaves: () => textSaves,
+    return { mapId, row, directory, bucket, repo, annotations: () => structuredClone(annotations), textSaves: () => textSaves,
         shared: () => shared, guest: () => { owner = false; }, revoke: () => { shared = null; }, app };
 }
 
@@ -139,6 +147,77 @@ async function notes(page) {
     await page.getByRole('button', { name: 'Open map notes', exact: true }).click();
     await page.getByRole('dialog').getByRole('button', { name: /^Fictional resource/ }).click();
 }
+async function verifyCompetingTabs(browser) {
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+    try {
+        const f = await fixture(context);
+        const first = await context.newPage();
+        const second = await context.newPage();
+        for (const page of [first, second]) {
+            page.on('pageerror', error => report.errors.push(error.message));
+            await page.goto(`${origin}?route=/my-directory/maps/${f.mapId}`);
+            await notes(page);
+            await page.getByRole('button', { name: 'Add another note', exact: true }).click();
+        }
+
+        const notesPath = `/my-maps/${f.mapId}/assets/hard/11/notes`;
+        const firstSaved = first.waitForResponse(response => response.url().endsWith(notesPath) && response.ok());
+        await first.getByRole('dialog').locator('textarea').last().fill('Fictional first tab private note');
+        await first.getByRole('button', { name: 'Close map notes', exact: true }).click();
+        await firstSaved;
+
+        const secondSave = second.waitForResponse(response => response.url().endsWith(notesPath));
+        await second.getByRole('dialog').locator('textarea').last().fill('Fictional second tab private draft');
+        await second.getByRole('button', { name: 'Close map notes', exact: true }).click();
+        const secondResponse = await secondSave;
+        check('two mounted tabs keep the first save when the second tab submits its older version',
+            secondResponse.status() === 409 && f.row.notes.items.length === 1
+            && f.row.notes.items[0].text === 'Fictional first tab private note' && !f.row.notes.items[0].isShared);
+
+        await second.getByRole('button', { name: 'Review unsaved notes', exact: true }).click();
+        const draft = second.getByLabel('Your unsaved notes', { exact: true });
+        await draft.getByText('Fictional second tab private draft', { exact: true }).waitFor();
+        const attempts = f.textSaves();
+        await draft.getByRole('button', { name: 'Load current saved notes' }).click();
+        await second.getByRole('dialog').getByText('Fictional first tab private note', { exact: true }).waitFor();
+        check('the second tab can compare its own draft with the first tab’s private note without writing',
+            await draft.getByText('Fictional second tab private draft', { exact: true }).isVisible()
+            && f.textSaves() === attempts);
+    } finally {
+        await context.close();
+    }
+}
+
+async function verifyLostReplyRetry(page, fixture, pathPattern) {
+    const attempts = [];
+    const base = fixture.row.notes.notesUpdatedAt;
+    await page.route(pathPattern, async route => {
+        const input = route.request().postDataJSON();
+        attempts.push(input);
+        if (attempts.length > 1) return route.fallback();
+        // The fictional write succeeds, but the gateway loses its response.
+        fixture.row.notes = { notesUpdatedAt: '2080-01-01T00:00:00.000Z',
+            items: input.notes.map((note, index) => ({ ...note, id: note.id ?? (700 + index) })) };
+        return route.fulfill({ status: 503, json: { error: 'Fictional reply unavailable' } });
+    });
+    await notes(page);
+    await page.getByRole('button', { name: 'Add another note', exact: true }).click();
+    await page.getByRole('dialog').locator('textarea').last().fill('Fictional note with an uncertain save');
+    await page.getByRole('checkbox', { name: 'Share this note', exact: true }).last().check();
+    const canonical = () => structuredClone(fixture.row.notes);
+    await page.getByRole('button', { name: 'Save notes', exact: true }).waitFor();
+    const committed = canonical();
+    const acknowledged = page.waitForResponse(response => response.url().endsWith('/assets/hard/11/notes') && response.ok());
+    await page.getByRole('button', { name: 'Save notes', exact: true }).click();
+    await acknowledged;
+    assert.deepEqual(attempts[0], attempts[1]);
+    assert.deepEqual(canonical(), committed);
+    check('phone: retry of a lost confirmation sends the identical draft and original version without duplicating its new note',
+        attempts.length === 2 && attempts[1].expectedNotesUpdatedAt === base);
+    await page.getByRole('button', { name: 'Close map notes', exact: true }).click();
+    await page.unroute(pathPattern);
+}
+
 async function upload(page, file) {
     await settle(async () => await page.getByRole('button', { name: 'Add image to notes', exact: true }).last().isEnabled());
     await page.locator('[data-map-note-images] input[type=file]:not([capture])').setInputFiles(file);
@@ -146,6 +225,7 @@ async function upload(page, file) {
 
 try {
     browser = await chromium.launch({ headless: true });
+    await verifyCompetingTabs(browser);
     for (const [name, viewport] of [['phone', { width: 390, height: 844 }], ['tablet', { width: 768, height: 1024 }]]) {
         const context = await browser.newContext({ viewport, hasTouch: true, isMobile: true, acceptDownloads: true });
         await context.addInitScript(() => {
@@ -226,7 +306,88 @@ try {
         // Reload stays in the original production-default layout.
         await notes(page); await settle(async () => await page.getByRole('link', { name: 'Download image', exact: true }).count() === 4);
         check(`${name}: image attachments and text survive reload`, await page.getByRole('dialog').innerText().then(text => text.includes('Fictional text stays')));
+        // Hold the first save of a new note while the owner types and changes visibility.
+        const requests = [], bases = [];
+        let release;
+        const held = new Promise(resolve => { release = resolve; });
+        const pathPattern = '**/assets/hard/11/notes';
+        await page.route(pathPattern, async route => {
+            const input = route.request().postDataJSON();
+            requests.push(input.notes); bases.push(input.expectedNotesUpdatedAt);
+            if (requests.length === 1) await held;
+            await route.fallback();
+        });
+        await page.getByRole('button', { name: 'Add another note', exact: true }).click();
+        const newNote = page.getByRole('dialog').locator('textarea').last();
+        await newNote.fill('Fictional queued note');
+        const shareNote = page.getByRole('checkbox', { name: 'Share this note', exact: true }).last();
+        await shareNote.check();
+        await settle(() => requests.length === 1);
+        await newNote.fill('Fictional queued note edited');
+        await shareNote.uncheck();
+        release();
+        await settle(() => requests.length >= 2);
+        const assignedId = 502; // Second inserted note in the fictional repository.
+        check(`${name}: queued edit sends the acknowledged note ID and latest privacy choice`,
+            requests[1][1].id === assignedId && requests[1][1].text === 'Fictional queued note edited'
+            && requests[1][1].isShared === false);
         await page.getByRole('button', { name: 'Close map notes', exact: true }).click();
+        await page.getByRole('dialog').waitFor({ state: 'hidden' });
+        check(`${name}: closing the saved draft needs no extra write`, requests.length === 2);
+        await page.unroute(pathPattern);
+        if (name === 'phone') await verifyLostReplyRetry(page, f, pathPattern);
+        await notes(page);
+        await page.getByRole('button', { name: 'Add another note', exact: true }).click();
+        await page.getByRole('dialog').locator('textarea').last().fill('Fictional draft from the older tab');
+        const remoteText = 'Fictional private update from the other tab';
+        f.row.notes = { items: [{ id: 501, text: remoteText, isShared: false }], notesUpdatedAt: '2090-01-01T00:00:00.000Z' };
+        let rejectSave;
+        const pendingConflict = new Promise(resolve => { rejectSave = resolve; });
+        await page.route(pathPattern, async route => { await pendingConflict; await route.fallback(); });
+        await page.getByRole('button', { name: 'Close map notes', exact: true }).click();
+        await page.getByRole('dialog').waitFor({ state: 'hidden' });
+        if (name === 'tablet') {
+            await notes(page);
+            await page.getByRole('button', { name: 'Add another note', exact: true }).click();
+            await page.getByRole('dialog').locator('textarea').last().fill('Second draft typed after reopening');
+        }
+        const writesAtClose = f.textSaves();
+        rejectSave();
+        await settle(() => f.textSaves() > writesAtClose);
+        check(`${name}: closing an older tab preserves the newer private note on the server`,
+            f.row.notes.items.length === 1 && f.row.notes.items[0].text === remoteText);
+        check(`${name}: consecutive saves use the observed and acknowledged note versions`,
+            typeof bases[0] === 'string' && typeof bases[1] === 'string' && bases[0] !== bases[1]);
+
+        if (name === 'phone') await page.getByRole('button', { name: 'Review unsaved notes', exact: true }).click();
+        const localCopy = page.getByLabel('Your unsaved notes', { exact: true });
+        await localCopy.getByText('Fictional draft from the older tab').waitFor();
+        if (name === 'tablet') {
+            await localCopy.getByText('Second draft typed after reopening').waitFor({ timeout: 3000 });
+            check('tablet: a rejected save retains the second draft typed after reopening', true);
+        }
+        const beforeRecovery = f.textSaves();
+        const mapEndpoint = `**/api/my-maps/${f.mapId}`;
+        await page.route(mapEndpoint, route => route.fulfill({ status: 503, json: { error: 'Fictional read failure' } }));
+        await page.getByRole('button', { name: 'Load current saved notes', exact: true }).click();
+        await localCopy.getByRole('alert').waitFor();
+        await localCopy.getByText('Fictional draft from the older tab').waitFor();
+        await page.unroute(mapEndpoint);
+        await page.getByRole('button', { name: 'Load current saved notes', exact: true }).click();
+        await page.getByRole('dialog').getByText(remoteText, { exact: true }).waitFor();
+        await localCopy.getByText('Fictional draft from the older tab').waitFor();
+        check(`${name}: delayed conflict preserves the closed draft and current private note without another write`,
+            f.textSaves() === beforeRecovery && f.row.notes.items.length === 1 && f.row.notes.items[0].id === 501
+            && f.row.notes.items[0].isShared === false);
+        await page.getByRole('button', { name: 'Add another note', exact: true }).click();
+        await page.getByRole('dialog').locator('textarea').last().fill('Manually recovered private text');
+        const confirmedSave = page.waitForResponse(response => response.url().endsWith('/assets/hard/11/notes') && response.ok());
+        await page.getByRole('button', { name: 'Close map notes', exact: true }).click();
+        await confirmedSave;
+        check(`${name}: deliberate edit uses fresh saved notes while retaining the other tab’s private note and ID`,
+            f.row.notes.items.length === 2 && f.row.notes.items[0].id === 501 && f.row.notes.items[0].text === remoteText
+            && !f.row.notes.items[0].isShared && f.row.notes.items[1].text === 'Manually recovered private text');
+        await page.unroute(pathPattern);
         await menu(page, 'Share'); await page.locator('[data-shared-note-image-review]').waitFor();
         check(`${name}: publish review names selected image count`, (await page.locator('[data-shared-note-image-review]').innerText()).includes('Selected images for this shared link: 1.'));
         await page.getByRole('button', { name: 'Publish share link', exact: true }).click(); await settle(() => Boolean(f.shared()));
@@ -250,6 +411,49 @@ try {
         check(`${name}: shared notes search cannot find private resources`,
             await sharedList.getByText('No resources match your search.').count() === 1);
         f.revoke(); check(`${name}: link revocation denies new image reads`, (await f.app.request(`/api/shared-maps/fictional-shared/note-images/${firstImage.assetId}`)).status === 404);
+        await context.close();
+    }
+    {
+        const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+        const f = await fixture(context), page = await context.newPage(); lastPage = page;
+        delete f.row.notes.notesUpdatedAt;
+        await page.goto(`${origin}?route=/my-directory/maps/${f.mapId}`);
+        await notes(page);
+        await page.getByRole('dialog').locator('textarea').fill('Original private draft with no observed version');
+        await page.getByRole('button', { name: 'Close map notes', exact: true }).click();
+        await page.getByRole('button', { name: 'Review unsaved notes', exact: true }).click();
+        check('an incomplete directory response keeps the private draft and sends no unguarded write', f.textSaves() === 0);
+        f.row.notes.notesUpdatedAt = null;
+        await page.getByRole('button', { name: 'Load current saved notes', exact: true }).click();
+        await page.getByRole('dialog').locator('textarea').fill('Private first account draft');
+        let release;
+        const pending = new Promise(resolve => { release = resolve; });
+        const pathPattern = '**/assets/hard/11/notes';
+        await page.route(pathPattern, async route => {
+            await pending;
+            await route.fulfill({ status: 409, json: { code: 'map_notes_conflict', error: 'Changed.' } });
+        });
+        await page.getByRole('button', { name: 'Close map notes', exact: true }).click();
+        let secondAccountReads = 0;
+        await page.route('**/api/auth/me', route => route.fulfill({ json: { user: { id: 82, name: 'Other fictional owner' } } }));
+        await page.route(`**/api/my-maps/${f.mapId}`, route => {
+            secondAccountReads++;
+            return route.fulfill({ json: { ...f.directory, name: 'Second fictional account map' } });
+        });
+        await settle(async () => {
+            await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+            return secondAccountReads > 0;
+        });
+        await page.getByRole('button', { name: 'Open map notes', exact: true }).waitFor();
+        const responseDelivered = page.waitForResponse(response => response.url().endsWith('/assets/hard/11/notes'));
+        release(); await responseDelivered;
+        await page.getByRole('button', { name: 'Open map notes', exact: true }).waitFor();
+        await notes(page);
+        check('a late conflict on the same URL cannot display the previous account’s draft',
+            !await page.getByText('Private first account draft', { exact: true }).count()
+            && !await page.getByText('Original private draft with no observed version', { exact: true }).count()
+            && !await page.getByLabel('Your unsaved notes', { exact: true }).count()
+            && !await page.getByRole('button', { name: 'Review unsaved notes', exact: true }).count());
         await context.close();
     }
     check('no page errors or unexpected application mutations', report.errors.length === 0 && report.unexpectedWrites.length === 0);
