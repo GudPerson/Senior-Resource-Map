@@ -313,6 +313,25 @@
   }
 }
 
+.auth-handoff-screen {
+  min-height: 100vh;
+  min-height: 100dvh;
+  background: var(--page-gradient);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .auth-handoff-logo {
+    animation: auth-handoff-breathe 1.6s ease-in-out infinite;
+  }
+}
+
+@keyframes auth-handoff-breathe {
+  50% {
+    opacity: 0.74;
+    transform: scale(0.94);
+  }
+}
+
 /* ───────────────── FONT SCALING PROTECTION ───────────────── */
 .disable-font-scaling {
   --font-scale: 1 !important;
