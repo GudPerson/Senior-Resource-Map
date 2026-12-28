@@ -389,7 +389,7 @@ export default function AuthPage({ isPartner = false }) {
             </div>
             {handoffVisible ? (
                 <div className="fixed inset-0 z-[100] overflow-y-auto">
-                    <AuthHandoffScreen returnTo={resolvePostAuthDestination()} />
+                    <AuthHandoffScreen />
                 </div>
             ) : null}
         </div>

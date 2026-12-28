@@ -70,7 +70,6 @@ export default function AuthTransitionPage() {
 
     return (
         <AuthHandoffScreen
-            returnTo={returnTo}
             fallbackVisible={fallbackVisible}
             onContinue={() => navigate(returnTo, { replace: true })}
         />
